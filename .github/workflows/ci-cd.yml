@@ -1,6 +1,7 @@
 # CI/CD de la API de M4 (G14).
 # En cada pull request: compilacion y tests, analisis de seguridad y prueba de punta a punta.
 # Al entrar a main (o al crear un tag v...), solo si todo lo anterior pasa, publica la imagen.
+# Despues de publicar la imagen de main, crea una version de Git y una Release.
 name: CI/CD
 
 on:
@@ -72,6 +73,8 @@ jobs:
     name: Construir y publicar la imagen
     needs: [tests, seguridad, e2e]
     runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
     permissions:
       contents: read
       packages: write
@@ -96,12 +99,40 @@ jobs:
             type=sha,prefix=sha-
             type=ref,event=tag
       - name: Construir (y publicar si no es un pull request)
+        id: build
         uses: docker/build-push-action@v7
         with:
           context: .
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+
+  release:
+    name: Publicar version y Release
+    needs: imagen
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: release-main
+      queue: max
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Etiquetar la imagen y publicar la Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IMAGE_DIGEST: ${{ needs.imagen.outputs.digest }}
+        run: bash .github/scripts/publicar-release.sh
 
   deploy-aws:
     name: Desplegar M4 en AWS EC2
