@@ -12,7 +12,7 @@ LATENCIA_HTTP = 'http_server_duration_milliseconds_count{service_name="m4-g14"}'
 SERIES = {
     "pedidos HTTP": (f"sum({LATENCIA_HTTP})", 12),
     "histograma HTTP (milisegundos)": (
-        'sum(http_server_duration_milliseconds_bucket{service_name="m4-g14",le="5"})', 0
+        'sum(http_server_duration_milliseconds_bucket{service_name="m4-g14",le="5.0"})', 0
     ),
     "CPU del proceso": ('process_cpu_seconds_total{service_name="m4-g14"}', 0.001),
     "RSS del proceso": ('process_resident_memory_bytes{service_name="m4-g14"}', 1),
