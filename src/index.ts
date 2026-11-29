@@ -12,6 +12,7 @@ const __dirname = path.dirname(__filename);
 
 const app = express();
 app.use(express.json());
+app.use(express.static(path.join(__dirname, '../front')));
 
 const PORT = 3000;
 const DATABASE_URL = process.env.DATABASE_URL || "postgresql://postgres:postgres@localhost:5433/postgres";
@@ -276,6 +277,71 @@ app.get('/health/ready', async (req: Request, res: Response): Promise<any> => {
         return res.status(200).json({ status: 'READY' });
     } catch (e) {
         return res.status(503).json({ status: 'DOWN' });
+    }
+});
+
+//ENDPOINT HTML
+app.get('/api/v1/conductores', async (req: Request, res: Response): Promise<any> => {
+    try {
+        // Obtener conductores disponibles por tipo de vehículo
+        const [autos, motos] = await Promise.all([
+            redisClient.smembers('conductores:disponibles:AUTO'),
+            redisClient.smembers('conductores:disponibles:MOTO')
+        ]);
+        
+        const candidatos = [
+            ...autos.map(id => ({ id, tipo: 'AUTO' })),
+            ...motos.map(id => ({ id, tipo: 'MOTO' }))
+        ];
+        
+        if (candidatos.length === 0) {
+            return res.status(200).json({
+                conductores: [],
+                generado_en: new Date().toISOString()
+            });
+        }
+
+        const pipe = redisClient.pipeline();
+        for (const c of candidatos) {
+            pipe.exists(`conductor:${c.id}:activo`);
+            pipe.exists(`conductor:${c.id}:reserva`);
+            pipe.geopos('conductores_geo', c.id);
+        }
+
+        const resultados = await pipe.exec() ?? [];
+
+        const conductores: Array<{
+            conductor_id: string;
+            tipo_vehiculo: string;
+            longitud: number;
+            latitud: number;
+        }> = [];
+
+        for (let i = 0; i < candidatos.length; i++) {
+            const activo = resultados[i * 3]?.[1] === 1;
+            const reservado = resultados[i * 3 + 1]?.[1] === 1;
+            const posicion = resultados[i * 3 + 2]?.[1] as any[] | null;
+
+            // Validar disponibilidad y ubicación
+            if (!activo || reservado || !posicion?.[0]) continue;
+
+            const ubicacion = posicion[0];
+
+            conductores.push({
+                conductor_id: candidatos[i].id,
+                tipo_vehiculo: candidatos[i].tipo,
+                longitud: parseFloat(ubicacion[0]),
+                latitud: parseFloat(ubicacion[1])
+            });
+        }
+
+        return res.status(200).json({
+            conductores,
+            generado_en: new Date().toISOString()
+        });
+    } catch (error) {
+        console.error("Error al listar conductores:", error);
+        return res.status(500).json({error: "Error interno al listar conductores"});
     }
 });
 
