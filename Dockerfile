@@ -20,7 +20,8 @@ RUN npm run build
 EXPOSE 3000
 
 # La app no corre como administrador del contenedor (hallazgo del análisis de seguridad)
+RUN mkdir -p /var/log/m4 && chown node:node /var/log/m4
 USER node
 
 # Comando para iniciar la aplicación ya compilada
-CMD ["npm", "run", "start"]
+CMD ["node", "dist/index.js"]

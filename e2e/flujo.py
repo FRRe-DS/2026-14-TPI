@@ -87,6 +87,8 @@ def main():
 
     codigo, texto = reservar(solicitud, "RESERVADO")
     comprobar("reservar", codigo == 200, codigo, texto)
+    codigo, texto = reservar(solicitud, "RESERVADO")
+    comprobar("repetir la reserva del mismo titular", codigo == 200, codigo, texto)
     codigo, texto = llamar("GET", cercanos)
     lista = conductores(texto)
     comprobar("reservado no aparece", codigo == 200 and lista is not None and "1" not in lista, codigo, texto)
@@ -96,6 +98,8 @@ def main():
     comprobar("otra solicitud no puede liberar", codigo == 409, codigo, texto)
     codigo, texto = reservar(solicitud, "LIBERADO")
     comprobar("liberar", codigo == 200, codigo, texto)
+    codigo, texto = reservar(solicitud, "LIBERADO")
+    comprobar("repetir la liberación", codigo == 200, codigo, texto)
 
     codigo, texto = llamar("GET", f"{a.api}/api/v1/rutas/estimacion?origen_latitud=-27.451&origen_longitud=-58.986&destino_latitud=-27.46&destino_longitud=-58.99")
     comprobar("estimacion de ruta", codigo == 200 and "distancia_estimada_km" in texto, codigo, texto)
