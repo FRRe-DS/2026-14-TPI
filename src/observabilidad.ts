@@ -1,4 +1,6 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
+import { format } from 'node:util';
 import { appendFile, mkdir, rename, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -67,11 +69,22 @@ export function registrarBusquedaCercanos(inicio: number): void {
 }
 
 export function trazarRedis<T>(comando: string, ejecutar: () => Promise<T>): Promise<T> {
+    return trazarCliente(comando, { 'db.system': 'redis', 'db.operation': comando }, ejecutar);
+}
+
+// Span de cada consulta a PostgreSQL. db.statement lleva la consulta parametrizada, sin los valores.
+export function trazarDb<T>(operacion: string, tabla: string, consulta: string, ejecutar: () => Promise<T>): Promise<T> {
+    return trazarCliente(`${operacion} ${tabla}`, {
+        'db.system': 'postgresql', 'db.operation': operacion, 'db.sql.table': tabla, 'db.statement': consulta
+    }, ejecutar);
+}
+
+function trazarCliente<T>(nombre: string, atributos: Record<string, string>, ejecutar: () => Promise<T>): Promise<T> {
     if (!sdk || !trace.getActiveSpan()?.isRecording()) return ejecutar();
 
-    return trazador.startActiveSpan(comando, {
+    return trazador.startActiveSpan(nombre, {
         kind: SpanKind.CLIENT,
-        attributes: { 'db.system': 'redis', 'db.operation': comando }
+        attributes: atributos
     }, async span => {
         try {
             return await ejecutar();
@@ -114,12 +127,43 @@ function guardarLog(datos: Record<string, string | number>): void {
         bytesArchivo += bytes;
         errorLogInformado = false;
     }).catch(() => {
-        if (!errorLogInformado) console.warn('[M4] No se pudo escribir el log de observabilidad');
+        if (!errorLogInformado) consolaOriginal.warn('[M4] No se pudo escribir el log de observabilidad');
         errorLogInformado = true;
         bytesArchivo = undefined;
     }).finally(() => {
         pendientes--;
     });
+}
+
+// ID de la solicitud en curso, para que los logs de la app queden asociados al pedido.
+const solicitudActual = new AsyncLocalStorage<string>();
+const consolaOriginal = { warn: console.warn.bind(console) };
+
+function otelTraceIdActual(): string {
+    const contextoSpan = trace.getActiveSpan()?.spanContext();
+    return contextoSpan && isSpanContextValid(contextoSpan) ? contextoSpan.traceId : '0'.repeat(32);
+}
+
+// Los logs de la app (console.*) también van al archivo que lee Promtail, como en G03.
+// Siguen saliendo por consola para docker logs.
+if (archivoLogs) {
+    const niveles = { log: 'INFO', info: 'INFO', warn: 'WARNING', error: 'ERROR' } as const;
+    for (const metodo of Object.keys(niveles) as Array<keyof typeof niveles>) {
+        const original = console[metodo].bind(console);
+        console[metodo] = (...argumentos: unknown[]) => {
+            original(...argumentos);
+            const requestId = solicitudActual.getStore() ?? '';
+            guardarLog({
+                timestamp: new Date().toISOString(),
+                service: nombreServicio,
+                level: niveles[metodo],
+                message: format(...argumentos),
+                trace_id: requestId,
+                request_id: requestId,
+                otel_trace_id: otelTraceIdActual()
+            });
+        };
+    }
 }
 
 const identificadorSeguro = /^[A-Za-z0-9._-]{1,128}$/;
@@ -174,8 +218,10 @@ export const observarHttp: RequestHandler = (req, res, next) => {
         }
     });
 
-    if (span) context.with(trace.setSpan(contextoPadre, span), next);
-    else next();
+    solicitudActual.run(requestId, () => {
+        if (span) context.with(trace.setSpan(contextoPadre, span), next);
+        else next();
+    });
 };
 
 export async function cerrarObservabilidad(): Promise<void> {

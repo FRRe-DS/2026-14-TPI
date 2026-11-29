@@ -51,3 +51,8 @@ python3 e2e/observabilidad.py
 El CI ejecuta ese flujo con el stack completo. Comprueba las métricas en Prometheus y sigue la misma solicitud desde su encabezado `X-Request-ID` hasta su log en Loki y su traza en Tempo. Para comparar carga, generá tráfico desde otra máquina, usá el mismo patrón de solicitudes y concurrencia en ambos ambientes y elegí el mismo rango de tiempo en Grafana.
 
 Desde Grafana Explore, podés buscar logs con `{service="m4-g14"}` y filtrar por el ID de la solicitud (`trace_id`) o por el ID de traza de OpenTelemetry (`otel_trace_id`). En Tempo, el span HTTP tiene el atributo `m4.request_id`.
+
+## Qué se registra
+
+- **Trazas:** un span por pedido HTTP. Dentro de él, un span por cada comando de Redis (`db.system=redis`) y por la consulta a PostgreSQL de estado operativo (`SELECT m4.conductor`, con `db.statement` parametrizado y sin valores).
+- **Logs:** con `LOG_DIR` definido, la API escribe en `app.log`, en JSON, una línea por pedido y además todo lo que la app emite por `console.*`, por ejemplo los errores de cada endpoint. Cada línea lleva el ID de la solicitud y el de la traza del pedido en curso. La consola se mantiene para `docker logs`.

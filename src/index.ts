@@ -9,7 +9,7 @@ import { fileURLToPath } from 'url';
 import { performance } from 'node:perf_hooks';
 import {
     cerrarObservabilidad, observarHttp, registrarBusquedaCercanos, registrarReserva,
-    registrarUbicacion, trazarRedis
+    registrarUbicacion, trazarDb, trazarRedis
 } from './observabilidad.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -87,7 +87,8 @@ app.put('/api/v1/conductores/:conductor_id/estado-operativo', async (req: Reques
 
         // Consultar tipo de vehículo desde PostgreSQL
         let tipoVehiculo = "AUTO";
-        const dbResult = await pool.query("SELECT tipo_vehiculo FROM m4.conductor WHERE id = $1", [conductor_id]);
+        const consultaTipo = "SELECT tipo_vehiculo FROM m4.conductor WHERE id = $1";
+        const dbResult = await trazarDb('SELECT', 'm4.conductor', consultaTipo, () => pool.query(consultaTipo, [conductor_id]));
         if (dbResult.rows.length > 0) {
             tipoVehiculo = String(dbResult.rows[0].tipo_vehiculo || "AUTO");
         }
@@ -302,8 +303,8 @@ app.get('/api/v1/conductores', async (req: Request, res: Response): Promise<any>
     try {
         // Obtener conductores disponibles por tipo de vehículo
         const [autos, motos] = await Promise.all([
-            redisClient.smembers('conductores:disponibles:AUTO'),
-            redisClient.smembers('conductores:disponibles:MOTO')
+            trazarRedis('SMEMBERS', () => redisClient.smembers('conductores:disponibles:AUTO')),
+            trazarRedis('SMEMBERS', () => redisClient.smembers('conductores:disponibles:MOTO'))
         ]);
         
         const candidatos = [
@@ -325,7 +326,7 @@ app.get('/api/v1/conductores', async (req: Request, res: Response): Promise<any>
             pipe.geopos('conductores_geo', c.id);
         }
 
-        const resultados = await pipe.exec() ?? [];
+        const resultados = await trazarRedis('PIPELINE', () => pipe.exec()) ?? [];
 
         const conductores: Array<{
             conductor_id: string;
