@@ -6,11 +6,17 @@ import swaggerUi from 'swagger-ui-express';
 import YAML from 'yamljs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { performance } from 'node:perf_hooks';
+import {
+    cerrarObservabilidad, observarHttp, registrarBusquedaCercanos, registrarReserva,
+    registrarUbicacion, trazarRedis
+} from './observabilidad.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
+app.use(observarHttp);
 app.use(express.json());
 
 const PORT = 3000;
@@ -40,14 +46,15 @@ app.put('/api/v1/conductores/:conductor_id/ubicacion', async (req: Request, res:
         const activoKey = `conductor:${conductor_id}:activo`;
 
         // Guardar hash de ubicación, agregar a índice geoespacial y marcar activo con TTL
-        await redisClient.hset(ubicacionKey, {
+        await trazarRedis('HSET', () => redisClient.hset(ubicacionKey, {
             latitud: String(latitud),
             longitud: String(longitud),
             timestamp_ubicacion: timestamp_ubicacion || new Date().toISOString()
-        });
+        }));
 
-        await redisClient.geoadd('conductores_geo', longitud, latitud, conductor_id);
-        await redisClient.set(activoKey, '1', 'EX', UBICACION_TTL_SEGUNDOS);
+        await trazarRedis('GEOADD', () => redisClient.geoadd('conductores_geo', longitud, latitud, conductor_id));
+        await trazarRedis('SET', () => redisClient.set(activoKey, '1', 'EX', UBICACION_TTL_SEGUNDOS));
+        registrarUbicacion();
 
         const recibida_en = new Date().toISOString();
         const expira_en = new Date(Date.now() + UBICACION_TTL_SEGUNDOS * 1000).toISOString();
@@ -87,9 +94,9 @@ app.put('/api/v1/conductores/:conductor_id/estado-operativo', async (req: Reques
         const setDisponibles = `conductores:disponibles:${tipoVehiculo}`;
 
         if (connected && availableEfectivo) {
-            await redisClient.sadd(setDisponibles, conductor_id);
+            await trazarRedis('SADD', () => redisClient.sadd(setDisponibles, conductor_id));
         } else {
-            await redisClient.srem(setDisponibles, conductor_id);
+            await trazarRedis('SREM', () => redisClient.srem(setDisponibles, conductor_id));
         }
 
         const recibido_en = new Date().toISOString();
@@ -119,14 +126,15 @@ app.get('/api/v1/conductores/cercanos', async (req: Request, res: Response): Pro
     const tipoVehiculo = Array.isArray(qTipo) ? String(qTipo[0]) : String(qTipo ?? 'AUTO');
     const radioKm = qRadio ? parseFloat(Array.isArray(qRadio) ? String(qRadio[0]) : String(qRadio)) : 5;
 
+    const inicioBusqueda = performance.now();
     try {
         // Búsqueda geoespacial en Redis ordenada por distancia ascendente
-        const resultados: any = await redisClient.geosearch(
+        const resultados: any = await trazarRedis('GEOSEARCH', () => redisClient.geosearch(
             'conductores_geo',
             'FROMLONLAT', origenLon, origenLat,
             'BYRADIUS', radioKm, 'km',
             'ASC', 'WITHDIST'
-        );
+        ));
 
         const setDisponibles = `conductores:disponibles:${tipoVehiculo}`;
         const conductores: Array<{
@@ -142,9 +150,9 @@ app.get('/api/v1/conductores/cercanos', async (req: Request, res: Response): Pro
                 const distancia = parseFloat(String(item[1]));
 
                 // Validar que esté activo (TTL vigente), disponible en el set y sin reserva temporal
-                const isActivo = await redisClient.exists(`conductor:${conductorId}:activo`);
-                const isDisponible = await redisClient.sismember(setDisponibles, conductorId);
-                const isReservado = await redisClient.exists(`conductor:${conductorId}:reserva`);
+                const isActivo = await trazarRedis('EXISTS', () => redisClient.exists(`conductor:${conductorId}:activo`));
+                const isDisponible = await trazarRedis('SISMEMBER', () => redisClient.sismember(setDisponibles, conductorId));
+                const isReservado = await trazarRedis('EXISTS', () => redisClient.exists(`conductor:${conductorId}:reserva`));
 
                 if (isActivo && isDisponible && !isReservado) {
                     conductores.push({
@@ -165,6 +173,8 @@ app.get('/api/v1/conductores/cercanos', async (req: Request, res: Response): Pro
     } catch (error) {
         console.error("Error en búsqueda geoespacial:", error);
         return res.status(500).json({ error: "Fallo en motor de búsqueda" });
+    } finally {
+        registrarBusquedaCercanos(inicioBusqueda);
     }
 });
 
@@ -186,10 +196,12 @@ app.post('/api/v1/conductores/:conductor_id/reserva', async (req: Request, res: 
     try {
         if (estado_temporal === 'RESERVADO') {
             // SET NX con expiración de 10 minutos (atómico)
-            const result = await redisClient.set(reservaKey, solicitud_id, 'EX', HOLD_DURACION_SEGUNDOS, 'NX');
+            const result = await trazarRedis('SET', () => redisClient.set(reservaKey, solicitud_id, 'EX', HOLD_DURACION_SEGUNDOS, 'NX'));
+            let repetida = false;
             if (!result) {
-                const currentHolder = await redisClient.get(reservaKey);
+                const currentHolder = await trazarRedis('GET', () => redisClient.get(reservaKey));
                 if (currentHolder && currentHolder !== solicitud_id) {
+                    registrarReserva('conflicto');
                     return res.status(409).json({
                         type: '/errores/conductor-reservado',
                         title: 'Conductor no disponible para reserva',
@@ -199,14 +211,18 @@ app.post('/api/v1/conductores/:conductor_id/reserva', async (req: Request, res: 
                         code: 'CONDUCTOR_RESERVADO'
                     });
                 }
+                repetida = currentHolder === solicitud_id;
             }
             // Retirar temporalmente de disponibles
-            await redisClient.srem(setAuto, conductor_id);
-            await redisClient.srem(setMoto, conductor_id);
+            await trazarRedis('SREM', () => redisClient.srem(setAuto, conductor_id));
+            await trazarRedis('SREM', () => redisClient.srem(setMoto, conductor_id));
+            if (result) registrarReserva('creada');
+            else if (repetida) registrarReserva('idempotente');
 
         } else if (estado_temporal === 'LIBERADO') {
-            const currentHolder = await redisClient.get(reservaKey);
+            const currentHolder = await trazarRedis('GET', () => redisClient.get(reservaKey));
             if (currentHolder && currentHolder !== solicitud_id) {
+                registrarReserva('conflicto');
                 return res.status(409).json({
                     type: '/errores/conflicto-reserva',
                     title: 'Conflicto al liberar',
@@ -215,7 +231,8 @@ app.post('/api/v1/conductores/:conductor_id/reserva', async (req: Request, res: 
                     instance: req.originalUrl
                 });
             }
-            await redisClient.del(reservaKey);
+            const eliminadas = await trazarRedis('DEL', () => redisClient.del(reservaKey));
+            if (eliminadas > 0) registrarReserva('liberada');
         }
 
         const actualizado_en = new Date().toISOString();
@@ -283,8 +300,17 @@ app.get('/health/ready', async (req: Request, res: Response): Promise<any> => {
 app.use('/docs', swaggerUi.serve, swaggerUi.setup(swaggerDocument));
 
 // Inicialización del servidor
-if (process.env.NODE_ENV !== "test") app.listen(PORT, () => {
-    console.log(`[M4] Servidor TypeScript ejecutándose en el puerto ${PORT}`);
-});
+if (process.env.NODE_ENV !== 'test') {
+    const servidor = app.listen(PORT, () => {
+        console.log(`[M4] Servidor TypeScript ejecutándose en el puerto ${PORT}`);
+    });
+    const detener = () => servidor.close(() => {
+        void cerrarObservabilidad().catch(() => {
+            console.warn('[M4] No se pudo cerrar OpenTelemetry correctamente');
+        }).finally(() => process.exit());
+    });
+    process.once('SIGTERM', detener);
+    process.once('SIGINT', detener);
+}
 
 export { app };

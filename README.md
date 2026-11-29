@@ -111,3 +111,7 @@ El despliegue actualiza solo la API. Conserva la base y Redis del ambiente,
 y restaura la versión anterior de la API si falla la comprobación de salud.
 Las migraciones nuevas de una base existente se deben aplicar por separado;
 Compose aplica los archivos de inicialización al crear una base vacía.
+
+## Observabilidad
+
+El [stack de observabilidad de G14](deploy/observabilidad/README.md) aprovisiona Grafana, métricas, trazas y logs comparables con G03.
