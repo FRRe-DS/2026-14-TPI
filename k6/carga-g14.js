@@ -28,6 +28,9 @@ export const options = {
   thresholds: {
     http_req_failed: ['rate<0.01'],
     http_req_duration: ['p(95)<1000'],
+    // Uno por paso, para ver en el resumen cuanto tarda cada uno
+    ...Object.fromEntries(['ubicacion', 'estado-operativo', 'cercanos', 'reserva', 'estimacion']
+      .map((paso) => [`http_req_duration{name:${paso}}`, ['p(95)<1000']])),
   },
   summaryTrendStats: ['avg', 'min', 'med', 'p(90)', 'p(95)', 'p(99)', 'max'],
 };
