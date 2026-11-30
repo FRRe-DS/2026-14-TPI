@@ -153,9 +153,9 @@ app.put('/api/v1/conductores/:conductor_id/ubicacion', async (req: Request, res:
         }
         registrarUbicacion();
 
-        return res.status(200).json({
+        return res.status(existia ? 200 : 201).json({
             conductor_id,
-            timestamp_ubicacion: timestamp_ubicacion || recibida_en,
+            timestamp_ubicacion: timestamp_ubicacion as string,
             recibida_en,
             vigente: true,
             expira_en
