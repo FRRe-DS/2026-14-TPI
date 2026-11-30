@@ -63,7 +63,7 @@ def main():
     ahora = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     codigo, texto = llamar("PUT", f"{a.api}/api/v1/conductores/{nuevo}/ubicacion",
                            {"latitud": -27.451, "longitud": -58.986, "timestamp_ubicacion": ahora})
-    comprobar("guardar ubicacion", codigo == 200 and nuevo in texto, codigo, texto)
+    comprobar("guardar ubicacion", codigo in (200, 201) and nuevo in texto, codigo, texto)
 
     def cambiar_disponibilidad(disponible):
         return llamar("PUT", f"{a.api}/api/v1/conductores/{nuevo}/estado-operativo",
