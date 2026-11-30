@@ -1,5 +1,5 @@
 import express from 'express';
-import type { Request, Response } from 'express';
+import type { Request, Response, NextFunction } from 'express';
 import { Redis } from 'ioredis';
 import swaggerUi from 'swagger-ui-express';
 import YAML from 'yamljs';
@@ -13,7 +13,6 @@ import {
 import { requestId } from './middleware/requestId.js';
 import { autenticacion, autenticacionActiva } from './middleware/autenticacion.js';
 import { sendProblem, logError, notFoundHandler, errorHandler } from './errors/problem.js';
-import { NextFunction, Request, Response } from 'express';
 import crypto from 'node:crypto';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -357,6 +356,7 @@ app.post('/api/v1/conductores/:conductor_id/reserva', async (req: Request, res: 
 
 // ESTIMACIÓN DE RUTAS
 app.get('/api/v1/rutas/estimacion', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
     return res.status(200).json({
         distancia_estimada_km: 6.8,
         eta_minutos: 18,
