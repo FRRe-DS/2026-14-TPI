@@ -58,17 +58,15 @@ vi.mock('node:fs/promises', async importOriginal => {
     return { ...real, appendFile: vi.fn(real.appendFile) };
 });
 
-const { redisMock, poolMock } = vi.hoisted(() => ({
+const { redisMock } = vi.hoisted(() => ({
     redisMock: {
         hset: vi.fn(), geoadd: vi.fn(), set: vi.fn(), get: vi.fn(), del: vi.fn(),
         sadd: vi.fn(), srem: vi.fn(), geosearch: vi.fn(), exists: vi.fn(), sismember: vi.fn(),
         smembers: vi.fn(), ping: vi.fn()
-    },
-    poolMock: { query: vi.fn() }
+    }
 }));
 
 vi.mock('ioredis', () => ({ Redis: vi.fn(function () { return redisMock; }) }));
-vi.mock('pg', () => ({ Pool: vi.fn(function () { return poolMock; }) }));
 
 import { appendFile } from 'node:fs/promises';
 import { app } from '../src/index.js';
@@ -135,8 +133,7 @@ describe('Logs a archivo', () => {
 });
 
 describe('Trazas', () => {
-    it('estado operativo: span HTTP con la consulta a PostgreSQL y el comando de Redis como hijos', async () => {
-        poolMock.query.mockResolvedValue({ rows: [{ tipo_vehiculo: 'MOTO' }] });
+    it('estado operativo: span HTTP con el comando de Redis como hijo', async () => {
         redisMock.sadd.mockResolvedValue(1);
 
         await request(app)
@@ -147,22 +144,12 @@ describe('Trazas', () => {
 
         const spans = spansDelPedido('traza-estado');
         const servidor = spans.find(s => s.kind === SERVER);
-        const db = spans.find(s => s.name === 'SELECT m4.conductor');
         const redis = spans.find(s => s.name === 'SADD');
 
         expect(servidor.name).toBe('PUT /api/v1/conductores/:conductor_id/estado-operativo');
         expect(servidor.attributes).toMatchObject({ 'http.status_code': 200, 'http.method': 'PUT' });
-        expect(db.kind).toBe(CLIENT);
-        expect(db.attributes).toMatchObject({
-            'db.system': 'postgresql',
-            'db.operation': 'SELECT',
-            'db.sql.table': 'm4.conductor',
-            'db.statement': 'SELECT tipo_vehiculo FROM m4.conductor WHERE id = $1'
-        });
-        // La consulta parametrizada no lleva el valor del conductor
-        expect(String(db.attributes['db.statement'])).not.toContain('5');
+        expect(redis.kind).toBe(CLIENT);
         expect(redis.attributes).toMatchObject({ 'db.system': 'redis', 'db.operation': 'SADD' });
-        expect(idPadre(db)).toBe(servidor.spanContext().spanId);
         expect(idPadre(redis)).toBe(servidor.spanContext().spanId);
     });
 

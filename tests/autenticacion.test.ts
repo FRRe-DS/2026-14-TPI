@@ -2,16 +2,10 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import request from 'supertest';
 import { SignJWT } from 'jose';
 
-// Mocks de Redis y PostgreSQL: estos tests solo prueban la autenticación
+// Mock de Redis: estos tests solo prueban la autenticación
 vi.mock('ioredis', () => ({
     Redis: vi.fn(function () {
         return { geosearch: vi.fn().mockResolvedValue([]), ping: vi.fn().mockResolvedValue('PONG') };
-    })
-}));
-
-vi.mock('pg', () => ({
-    Pool: vi.fn(function () {
-        return { query: vi.fn() };
     })
 }));
 
