@@ -99,7 +99,7 @@ app.put('/api/v1/conductores/:conductor_id/ubicacion', async (req: Request, res:
 
     try {
         const ubicacionKey = `conductor:${conductor_id}:ubicacion`;
-        const activoKey = `conductor:${conductor_id}:activo`;
+        
                 // Leer la ubicación anterior antes de guardar
         const previa = await trazarRedis('HGETALL', () => redisClient.hgetall(ubicacionKey));
         const existia = Object.keys(previa).length > 0;
@@ -132,19 +132,26 @@ app.put('/api/v1/conductores/:conductor_id/ubicacion', async (req: Request, res:
             }
         }
 
-        // Guardar hash de ubicación, agregar a índice geoespacial y marcar activo con TTL
-        await trazarRedis('HSET', () => redisClient.hset(ubicacionKey, {
-            latitud: String(latitud),
-            longitud: String(longitud),
-            timestamp_ubicacion: timestamp_ubicacion || new Date().toISOString()
-        }));
-
-        await trazarRedis('GEOADD', () => redisClient.geoadd('conductores_geo', longitud, latitud, conductor_id));
-        await trazarRedis('SET', () => redisClient.set(activoKey, '1', 'EX', UBICACION_TTL_SEGUNDOS));
-        registrarUbicacion();
-
         const recibida_en = new Date().toISOString();
         const expira_en = new Date(Date.now() + UBICACION_TTL_SEGUNDOS * 1000).toISOString();
+
+        // Guardado atómico: hash de ubicación + TTL + índice geoespacial
+        const resultadoTx = await trazarRedis('MULTI', () => redisClient
+            .multi()
+            .hset(ubicacionKey, {
+                latitud: String(latitud),
+                longitud: String(longitud),
+                timestamp_ubicacion: timestamp_ubicacion as string,
+                recibida_en
+            })
+            .expire(ubicacionKey, UBICACION_TTL_SEGUNDOS)
+            .geoadd('conductores_geo', longitud, latitud, conductor_id)
+            .exec());
+
+        if (!resultadoTx || resultadoTx.some(([err]) => err)) {
+            throw new Error('Falló la transacción de ubicación en Redis');
+        }
+        registrarUbicacion();
 
         return res.status(200).json({
             conductor_id,
