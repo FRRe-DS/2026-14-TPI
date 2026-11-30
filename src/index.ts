@@ -11,12 +11,15 @@ import {
     cerrarObservabilidad, observarHttp, registrarBusquedaCercanos, registrarReserva,
     registrarUbicacion, trazarDb, trazarRedis
 } from './observabilidad.js';
+import { requestId } from './middleware/requestId.js';
+import { sendProblem, logError, notFoundHandler, errorHandler } from './errors/problem.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
 app.use(observarHttp);
+app.use(requestId);
 app.use(express.json());
 app.use(express.static(path.join(__dirname, '../front')));
 
@@ -68,8 +71,12 @@ app.put('/api/v1/conductores/:conductor_id/ubicacion', async (req: Request, res:
             expira_en
         });
     } catch (error) {
-        console.error("Error al actualizar ubicación:", error);
-        return res.status(500).json({ error: "Fallo interno de telemetría" });
+    logError(req, error);
+    return sendProblem(req, res, {
+        status: 500,
+        title: 'Error interno',
+        detail: 'No se pudo actualizar la ubicación.',
+        });
     }
 });
 
@@ -110,9 +117,13 @@ app.put('/api/v1/conductores/:conductor_id/estado-operativo', async (req: Reques
             recibido_en
         });
     } catch (error) {
-        console.error("Error al actualizar estado operativo:", error);
-        return res.status(500).json({ error: "Error interno al actualizar estado" });
-    }
+    logError(req, error);
+    return sendProblem(req, res, {
+        status: 500,
+        title: 'Error interno',
+        detail: 'No se pudo actualizar el estado operativo.',
+    });
+}
 });
 
 
@@ -173,8 +184,12 @@ app.get('/api/v1/conductores/cercanos', async (req: Request, res: Response): Pro
             generado_en: new Date().toISOString()
         });
     } catch (error) {
-        console.error("Error en búsqueda geoespacial:", error);
-        return res.status(500).json({ error: "Fallo en motor de búsqueda" });
+    logError(req, error);
+    return sendProblem(req, res, {
+        status: 500,
+        title: 'Error interno',
+        detail: 'No se pudo encontrar ubbicación geoespacial.',
+    });
     } finally {
         registrarBusquedaCercanos(inicioBusqueda);
     }
@@ -204,13 +219,12 @@ app.post('/api/v1/conductores/:conductor_id/reserva', async (req: Request, res: 
                 const currentHolder = await trazarRedis('GET', () => redisClient.get(reservaKey));
                 if (currentHolder && currentHolder !== solicitud_id) {
                     registrarReserva('conflicto');
-                    return res.status(409).json({
+                    return sendProblem(req, res, {
+                        status: 409,
                         type: '/errores/conductor-reservado',
                         title: 'Conductor no disponible para reserva',
-                        status: 409,
                         detail: 'El conductor ya está reservado por otra solicitud.',
-                        instance: req.originalUrl,
-                        code: 'CONDUCTOR_RESERVADO'
+                        code: 'CONDUCTOR_RESERVADO',
                     });
                 }
                 repetida = currentHolder === solicitud_id;
@@ -225,12 +239,12 @@ app.post('/api/v1/conductores/:conductor_id/reserva', async (req: Request, res: 
             const currentHolder = await trazarRedis('GET', () => redisClient.get(reservaKey));
             if (currentHolder && currentHolder !== solicitud_id) {
                 registrarReserva('conflicto');
-                return res.status(409).json({
+                return sendProblem(req, res, {
+                    status: 409,
                     type: '/errores/conflicto-reserva',
                     title: 'Conflicto al liberar',
-                    status: 409,
                     detail: 'La solicitud_id no coincide con la reserva actual.',
-                    instance: req.originalUrl
+                    code: 'SOLICITUD_NO_COINCIDE',
                 });
             }
             const eliminadas = await trazarRedis('DEL', () => redisClient.del(reservaKey));
@@ -249,9 +263,13 @@ app.post('/api/v1/conductores/:conductor_id/reserva', async (req: Request, res: 
             idempotente: false
         });
     } catch (error) {
-        console.error("Error en reserva temporal:", error);
-        return res.status(500).json({ error: "Error interno al procesar reserva" });
-    }
+    logError(req, error);
+    return sendProblem(req, res, {
+        status: 500,
+        title: 'Error interno',
+        detail: 'No se pudo realizar la reserva',
+    });
+}
 });
 
 
@@ -294,8 +312,13 @@ app.get('/health/ready', async (req: Request, res: Response): Promise<any> => {
         await redisClient.ping();
         return res.status(200).json({ status: 'READY' });
     } catch (e) {
-        return res.status(503).json({ status: 'DOWN' });
-    }
+    logError(req, e);
+    return sendProblem(req, res, {
+        status: 503,
+        title: 'Servicio no disponible',
+        detail: 'La instancia no está lista para atender solicitudes.',
+    });
+}
 });
 
 //ENDPOINT HTML
@@ -365,6 +388,8 @@ app.get('/api/v1/conductores', async (req: Request, res: Response): Promise<any>
 
 // Montar la interfaz de Swagger
 app.use('/docs', swaggerUi.serve, swaggerUi.setup(swaggerDocument));
+app.use(notFoundHandler);
+app.use(errorHandler);
 
 // Inicialización del servidor
 if (process.env.NODE_ENV !== 'test') {
