@@ -140,7 +140,13 @@ describe('PUT/api/v1/conductores/:conductor_id/ubicacion', () => {
 
         expect(respuesta.status).toBe(500);
 
-        expect(respuesta.body.error).toBe('Fallo interno de telemetría');
+        // Formato de error RFC 7807 (Problem Details), sin detalles internos
+        expect(respuesta.headers['content-type']).toContain('application/problem+json');
+        expect(respuesta.body).toMatchObject({
+            status: 500,
+            title: 'Error interno',
+            detail: 'No se pudo actualizar la ubicación.'
+        });
 
         expect(redisMock.hset).toHaveBeenCalledTimes(1);
         expect(redisMock.geoadd).not.toHaveBeenCalled();
@@ -166,7 +172,13 @@ describe('PUT/api/v1/conductores/:conductor_id/ubicacion', () => {
 
         expect(respuesta.status).toBe(500);
 
-        expect(respuesta.body.error).toBe('Fallo interno de telemetría');
+        // Formato de error RFC 7807 (Problem Details), sin detalles internos
+        expect(respuesta.headers['content-type']).toContain('application/problem+json');
+        expect(respuesta.body).toMatchObject({
+            status: 500,
+            title: 'Error interno',
+            detail: 'No se pudo actualizar la ubicación.'
+        });
 
         expect(redisMock.hset).toHaveBeenCalledTimes(1);
         expect(redisMock.geoadd).toHaveBeenCalledTimes(1);
@@ -192,7 +204,13 @@ describe('PUT/api/v1/conductores/:conductor_id/ubicacion', () => {
 
         expect(respuesta.status).toBe(500);
 
-        expect(respuesta.body.error).toBe('Fallo interno de telemetría');
+        // Formato de error RFC 7807 (Problem Details), sin detalles internos
+        expect(respuesta.headers['content-type']).toContain('application/problem+json');
+        expect(respuesta.body).toMatchObject({
+            status: 500,
+            title: 'Error interno',
+            detail: 'No se pudo actualizar la ubicación.'
+        });
 
         expect(redisMock.hset).toHaveBeenCalledTimes(1);
         expect(redisMock.geoadd).toHaveBeenCalledTimes(1);
@@ -416,7 +434,13 @@ describe('PUT/api/v1/conductores/:conductor_id/estado-operativo', () => {
 
         expect(respuesta.status).toBe(500);
 
-        expect(respuesta.body.error).toBe("Error interno al actualizar estado");
+        // Formato de error RFC 7807 (Problem Details), sin detalles internos
+        expect(respuesta.headers['content-type']).toContain('application/problem+json');
+        expect(respuesta.body).toMatchObject({
+            status: 500,
+            title: 'Error interno',
+            detail: 'No se pudo actualizar el estado operativo.'
+        });
 
         expect(poolMock.query).toHaveBeenCalledWith(
             "SELECT tipo_vehiculo FROM m4.conductor WHERE id = $1",
@@ -452,7 +476,13 @@ describe('PUT/api/v1/conductores/:conductor_id/estado-operativo', () => {
 
         expect(respuesta.status).toBe(500);
 
-        expect(respuesta.body.error).toBe("Error interno al actualizar estado");
+        // Formato de error RFC 7807 (Problem Details), sin detalles internos
+        expect(respuesta.headers['content-type']).toContain('application/problem+json');
+        expect(respuesta.body).toMatchObject({
+            status: 500,
+            title: 'Error interno',
+            detail: 'No se pudo actualizar el estado operativo.'
+        });
 
         expect(poolMock.query).toHaveBeenCalledWith(
             "SELECT tipo_vehiculo FROM m4.conductor WHERE id = $1",
@@ -491,7 +521,7 @@ describe('POST/api/v1/geocodificaciones', () => {
     it('rellena etiqueta con datos', async () => {
         const datos = {
             direccion: 'Av. 9 de Julio 100',
-            localidad: 'Buenos Aires',
+            localidad: 'Resistencia',
             pais: 'Argentina'
         };
 
@@ -501,11 +531,12 @@ describe('POST/api/v1/geocodificaciones', () => {
             .send(datos);
         //-----
 
+        // La geocodificación simulada devuelve coordenadas de Resistencia
         expect(respuesta.status).toBe(200);
         expect(respuesta.body.coincidencias[0]).toEqual({
-            latitud: -34.6037,
-            longitud: -58.3816,
-            etiqueta: 'Av. 9 de Julio 100, Buenos Aires, Argentina',
+            latitud: -27.4511,
+            longitud: -58.9867,
+            etiqueta: 'Av. 9 de Julio 100, Resistencia, Argentina',
             confianza: 0.95
         });
     });
@@ -521,9 +552,9 @@ describe('POST/api/v1/geocodificaciones', () => {
         
         expect(respuesta.status).toBe(200);
         
-        //La etiqueta siempre crea las ","
+        //La etiqueta siempre crea las ","; la localidad por defecto es Resistencia
         expect(respuesta.body.coincidencias[0].etiqueta).toBe(
-            ', Buenos Aires, '
+            ', Resistencia, '
         );
     });
 });
@@ -582,12 +613,17 @@ describe('GET/api/v1/conductores/cercanos', () => {
     });
 
 
-    it('aplica valores predeterminados', async () => {
+    it('aplica el radio predeterminado de 5 km', async () => {
         redisMock.geosearch.mockResolvedValue([]);
 
         // ACT
         const respuesta = await request(app)
-            .get('/api/v1/conductores/cercanos');
+            .get('/api/v1/conductores/cercanos')
+            .query({
+                origen_latitud: '-27.451',
+                origen_longitud: '-58.986',
+                tipo_vehiculo: 'AUTO'
+            });
         //-----
 
         expect(respuesta.status).toBe(200);
@@ -597,10 +633,28 @@ describe('GET/api/v1/conductores/cercanos', () => {
 
         expect(redisMock.geosearch).toHaveBeenCalledWith(
             'conductores_geo',
-            'FROMLONLAT', 0, 0,
+            'FROMLONLAT', -58.986, -27.451,
             'BYRADIUS', 5, 'km',
             'ASC', 'WITHDIST'
         );
+    });
+
+    it('devuelve 400 si faltan los parámetros obligatorios', async () => {
+        // ACT
+        const respuesta = await request(app)
+            .get('/api/v1/conductores/cercanos');
+        //-----
+
+        // Según el contrato, origen_latitud, origen_longitud y tipo_vehiculo son obligatorios
+        expect(respuesta.status).toBe(400);
+        expect(respuesta.headers['content-type']).toContain('application/problem+json');
+        expect(respuesta.body).toMatchObject({
+            status: 400,
+            title: 'Solicitud inválida',
+            detail: 'El parámetro origen_latitud es obligatorio.'
+        });
+
+        expect(redisMock.geosearch).not.toHaveBeenCalled();
     });
 
     it('no encuentra conductores(respuesta[])', async () => {
@@ -611,7 +665,8 @@ describe('GET/api/v1/conductores/cercanos', () => {
             .get('/api/v1/conductores/cercanos')
             .query({
                 origen_latitud: '-27.451',
-                origen_longitud: '-58.986'
+                origen_longitud: '-58.986',
+                tipo_vehiculo: 'AUTO'
             });
         //-----
 
@@ -625,13 +680,22 @@ describe('GET/api/v1/conductores/cercanos', () => {
 
         // ACT
         const respuesta = await request(app)
-            .get('/api/v1/conductores/cercanos');
+            .get('/api/v1/conductores/cercanos')
+            .query({
+                origen_latitud: '-27.451',
+                origen_longitud: '-58.986',
+                tipo_vehiculo: 'AUTO'
+            });
         //-----
 
         expect(respuesta.status).toBe(500);
 
-        expect(respuesta.body).toEqual({
-            error: 'Fallo en motor de búsqueda'
+        // Formato de error RFC 7807 (Problem Details), sin detalles internos
+        expect(respuesta.headers['content-type']).toContain('application/problem+json');
+        expect(respuesta.body).toMatchObject({
+            status: 500,
+            title: 'Error interno',
+            detail: 'No se pudo buscar conductores cercanos.'
         });
     });
 });

@@ -195,17 +195,27 @@ describe('Observabilidad', () => {
         expect(invalido.headers['x-request-id']).not.toBe('no válido <script>');
     });
 
+    it('el X-Request-ID que recibe el cliente es el mismo que queda en los logs', async () => {
+        // Sin X-Request-ID entrante, M4 genera uno: tiene que ser el mismo en la respuesta y en los logs
+        const respuesta = await request(app).get('/api/v1/rutas/estimacion');
+        const id = respuesta.headers['x-request-id'];
+
+        const final = (await lineasDelLog()).find(linea => linea.message === 'Petición HTTP finalizada' && linea.request_id === id);
+        expect(final).toBeDefined();
+    });
+
     it('escribe en el archivo el pedido y los logs de la app con el mismo ID de solicitud', async () => {
         redisMock.smembers.mockRejectedValue(new Error('redis caído'));
 
         await request(app).get('/api/v1/conductores').set('X-Request-ID', 'pedido-con-error');
 
         const delPedido = (await lineasDelLog()).filter(linea => linea.request_id === 'pedido-con-error');
-        const error = delPedido.find(linea => linea.message.startsWith('Error al listar conductores'));
+        // El middleware de errores (logError) registra el mensaje del error original
+        const error = delPedido.find(linea => linea.level === 'ERROR' && linea.message.includes('redis caído'));
         const final = delPedido.find(linea => linea.message === 'Petición HTTP finalizada');
 
         expect(error).toMatchObject({ level: 'ERROR', service: 'm4-g14', trace_id: 'pedido-con-error' });
-        expect(error.message).toContain('redis caído');
+        expect(error?.message).toContain('redis caído');
         expect(final).toMatchObject({ level: 'ERROR', http_route: '/api/v1/conductores', http_status_code: 500 });
     });
 
