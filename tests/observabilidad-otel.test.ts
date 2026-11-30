@@ -60,7 +60,7 @@ vi.mock('node:fs/promises', async importOriginal => {
 
 const { redisMock, poolMock } = vi.hoisted(() => ({
     redisMock: {
-        hset: vi.fn(), geoadd: vi.fn(), set: vi.fn(), get: vi.fn(), del: vi.fn(),
+        hset: vi.fn(), hgetall: vi.fn(), geoadd: vi.fn(), set: vi.fn(), get: vi.fn(), del: vi.fn(),
         sadd: vi.fn(), srem: vi.fn(), geosearch: vi.fn(), exists: vi.fn(), sismember: vi.fn(),
         smembers: vi.fn(), ping: vi.fn()
     },
@@ -77,7 +77,6 @@ import { cerrarObservabilidad, trazarRedis } from '../src/observabilidad.js';
 const archivoLog = join(directorioLogs, 'app.log');
 const ERROR = 2; // SpanStatusCode.ERROR
 const SERVER = 1; // SpanKind.SERVER
-const CLIENT = 2; // SpanKind.CLIENT
 
 async function exportarTrazas(): Promise<void> {
     await (trace.getTracerProvider() as any).getDelegate().forceFlush();
@@ -135,35 +134,30 @@ describe('Logs a archivo', () => {
 });
 
 describe('Trazas', () => {
-    it('estado operativo: span HTTP con la consulta a PostgreSQL y el comando de Redis como hijos', async () => {
-        poolMock.query.mockResolvedValue({ rows: [{ tipo_vehiculo: 'MOTO' }] });
-        redisMock.sadd.mockResolvedValue(1);
+    it('estado operativo: span HTTP con los comandos de Redis como hijos', async () => {
+        redisMock.hgetall.mockResolvedValue({});
+        redisMock.hset.mockResolvedValue(5);
 
         await request(app)
             .put('/api/v1/conductores/5/estado-operativo')
             .set('X-Request-ID', 'traza-estado')
-            .send({ event_id: 'e1', connected: true, available: true });
+            .send({ event_id: '018f1f20-a128-739e-8af1-4caa35108a91', connected: true, available: true });
         await exportarTrazas();
 
         const spans = spansDelPedido('traza-estado');
         const servidor = spans.find(s => s.kind === SERVER);
-        const db = spans.find(s => s.name === 'SELECT m4.conductor');
-        const redis = spans.find(s => s.name === 'SADD');
+        const lectura = spans.find(s => s.name === 'HGETALL');
+        const escritura = spans.find(s => s.name === 'HSET');
 
         expect(servidor.name).toBe('PUT /api/v1/conductores/:conductor_id/estado-operativo');
-        expect(servidor.attributes).toMatchObject({ 'http.status_code': 200, 'http.method': 'PUT' });
-        expect(db.kind).toBe(CLIENT);
-        expect(db.attributes).toMatchObject({
-            'db.system': 'postgresql',
-            'db.operation': 'SELECT',
-            'db.sql.table': 'm4.conductor',
-            'db.statement': 'SELECT tipo_vehiculo FROM m4.conductor WHERE id = $1'
-        });
-        // La consulta parametrizada no lleva el valor del conductor
-        expect(String(db.attributes['db.statement'])).not.toContain('5');
-        expect(redis.attributes).toMatchObject({ 'db.system': 'redis', 'db.operation': 'SADD' });
-        expect(idPadre(db)).toBe(servidor.spanContext().spanId);
-        expect(idPadre(redis)).toBe(servidor.spanContext().spanId);
+        // Primera proyección operativa del conductor: 201
+        expect(servidor.attributes).toMatchObject({ 'http.status_code': 201, 'http.method': 'PUT' });
+        expect(lectura.attributes).toMatchObject({ 'db.system': 'redis', 'db.operation': 'HGETALL' });
+        expect(escritura.attributes).toMatchObject({ 'db.system': 'redis', 'db.operation': 'HSET' });
+        expect(idPadre(lectura)).toBe(servidor.spanContext().spanId);
+        expect(idPadre(escritura)).toBe(servidor.spanContext().spanId);
+        // Ya no consulta PostgreSQL
+        expect(spans.find(s => s.name === 'SELECT m4.conductor')).toBeUndefined();
     });
 
     it('marca con error el span de Redis que falla y el span HTTP con 500', async () => {

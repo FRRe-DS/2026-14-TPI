@@ -70,7 +70,8 @@ def main():
                       {"event_id": str(uuid.uuid4()), "connected": True, "available": disponible})
 
     codigo, texto = cambiar_disponibilidad(True)
-    comprobar("ponerse disponible", codigo == 200, codigo, texto)
+    # 201 la primera vez (crea la proyección operativa), 200 al actualizarla
+    comprobar("ponerse disponible", codigo in (200, 201), codigo, texto)
     codigo, texto = llamar("GET", cercanos)
     comprobar("el conductor nuevo aparece en cercanos", codigo == 200 and nuevo in (conductores(texto) or []), codigo, texto)
     codigo, texto = cambiar_disponibilidad(False)
