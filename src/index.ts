@@ -23,18 +23,29 @@ app.use(requestId);
 app.use(express.json());
 app.use(express.static(path.join(__dirname, '../front')));
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 const DATABASE_URL = process.env.DATABASE_URL || "postgresql://postgres:postgres@localhost:5433/postgres";
 const REDIS_URL = process.env.REDIS_URL || "redis://localhost:6379";
-const UBICACION_TTL_SEGUNDOS = 30;
-const HOLD_DURACION_SEGUNDOS = 600; // 10 minutos de reserva temporal según contrato
+
+const UBICACION_TTL_SEGUNDOS =
+    Number(process.env.UBICACION_TTL_SEGUNDOS) || 30;
+const HOLD_DURACION_SEGUNDOS =
+    Number(process.env.HOLD_DURACION_SEGUNDOS) || 600; // 10 minutos de reserva temporal según contrato
+
+const M3_BASE_URL = process.env.M3_BASE_URL || "";
+const M3_TIMEOUT_MS = Number(process.env.M3_TIMEOUT_MS) || 2000;
+const IDEMPOTENCIA_TTL_SEGUNDOS =
+    Number(process.env.IDEMPOTENCIA_TTL_SEGUNDOS) || 10800;
+
+const RADIOS_BUSQUEDA_KM = [5, 6.5, 8, 9.5] as const;
+
 
 // Conexiones a PostgreSQL (persistente) y Redis (efímero/geoespacial)
 const pool = new Pool({ connectionString: DATABASE_URL });
 const redisClient = new Redis(REDIS_URL);
 
 // Cargar el archivo OpenAPI
-const swaggerDocument = YAML.load(path.join(__dirname, '../openapiM4.yml'));
+const swaggerDocument = YAML.load(path.join(__dirname, '../contracts/openapi.yml'));
 
 // ACTUALIZAR UBICACIÓN VIGENTE
 app.put('/api/v1/conductores/:conductor_id/ubicacion', async (req: Request, res: Response): Promise<any> => {
@@ -132,12 +143,84 @@ app.get('/api/v1/conductores/cercanos', async (req: Request, res: Response): Pro
     const qLat = req.query.origen_latitud;
     const qLon = req.query.origen_longitud;
     const qTipo = req.query.tipo_vehiculo;
-    const qRadio = req.query.radio_km;
+    const qLimite = req.query.limite;
 
-    const origenLat = parseFloat(Array.isArray(qLat) ? String(qLat[0]) : String(qLat ?? '0'));
-    const origenLon = parseFloat(Array.isArray(qLon) ? String(qLon[0]) : String(qLon ?? '0'));
-    const tipoVehiculo = Array.isArray(qTipo) ? String(qTipo[0]) : String(qTipo ?? 'AUTO');
-    const radioKm = qRadio ? parseFloat(Array.isArray(qRadio) ? String(qRadio[0]) : String(qRadio)) : 5;
+    // Los tres parámetros son obligatorios y deben llegar como valores simples.
+    if (typeof qLat !== 'string' || qLat.trim() === '') {
+        return sendProblem(req, res, {
+            status: 400,
+            title: 'Solicitud inválida',
+            detail: 'El parámetro origen_latitud es obligatorio.'
+        });
+    }
+
+    if (typeof qLon !== 'string' || qLon.trim() === '') {
+        return sendProblem(req, res, {
+            status: 400,
+            title: 'Solicitud inválida',
+            detail: 'El parámetro origen_longitud es obligatorio.'
+        });
+    }
+
+    if (typeof qTipo !== 'string' || qTipo.trim() === '') {
+        return sendProblem(req, res, {
+            status: 400,
+            title: 'Solicitud inválida',
+            detail: 'El parámetro tipo_vehiculo es obligatorio.'
+        });
+    }
+
+    const origenLat = Number(qLat);
+    if (!Number.isFinite(origenLat) || origenLat < -90 || origenLat > 90) {
+        return sendProblem(req, res, {
+            status: 400,
+            title: 'Solicitud inválida',
+            detail: 'origen_latitud debe ser un número entre -90 y 90.'
+        });
+    }
+
+    const origenLon = Number(qLon);
+    if (!Number.isFinite(origenLon) || origenLon < -180 || origenLon > 180) {
+        return sendProblem(req, res, {
+            status: 400,
+            title: 'Solicitud inválida',
+            detail: 'origen_longitud debe ser un número entre -180 y 180.'
+        });
+    }
+
+    const tipoVehiculo = qTipo.trim().toUpperCase();
+    if (tipoVehiculo !== 'AUTO' && tipoVehiculo !== 'MOTO') {
+        return sendProblem(req, res, {
+            status: 400,
+            title: 'Solicitud inválida',
+            detail: 'tipo_vehiculo debe ser AUTO o MOTO.'
+        });
+    }
+
+    let limite = 20;
+    if (qLimite !== undefined) {
+        if (typeof qLimite !== 'string' || qLimite.trim() === '') {
+            return sendProblem(req, res, {
+                status: 400,
+                title: 'Solicitud inválida',
+                detail: 'limite debe ser un número entero entre 1 y 100.'
+            });
+        }
+
+        const limiteRecibido = Number(qLimite);
+        if (!Number.isInteger(limiteRecibido) || limiteRecibido < 1 || limiteRecibido > 100) {
+            return sendProblem(req, res, {
+                status: 400,
+                title: 'Solicitud inválida',
+                detail: 'limite debe ser un número entero entre 1 y 100.'
+            });
+        }
+
+        limite = limiteRecibido;
+    }
+
+    const radioKm = RADIOS_BUSQUEDA_KM[0];
+
 
     const inicioBusqueda = performance.now();
     try {
@@ -178,8 +261,10 @@ app.get('/api/v1/conductores/cercanos', async (req: Request, res: Response): Pro
             }
         }
 
+        res.setHeader('Cache-Control', 'no-store');
+
         return res.status(200).json({
-            conductores,
+            conductores: conductores.slice(0, limite),
             radio_aplicado_km: radioKm,
             generado_en: new Date().toISOString()
         });
@@ -188,7 +273,7 @@ app.get('/api/v1/conductores/cercanos', async (req: Request, res: Response): Pro
     return sendProblem(req, res, {
         status: 500,
         title: 'Error interno',
-        detail: 'No se pudo encontrar ubbicación geoespacial.',
+        detail: 'No se pudo listar los conductores.',
     });
     } finally {
         registrarBusquedaCercanos(inicioBusqueda);
@@ -288,13 +373,13 @@ app.get('/api/v1/rutas/estimacion', (req: Request, res: Response) => {
 app.post('/api/v1/geocodificaciones', (req: Request, res: Response) => {
     const body = req.body || {};
     const direccion = String(body.direccion || '');
-    const localidad = String(body.localidad || 'Buenos Aires');
+    const localidad = String(body.localidad || 'Resistencia');
     const pais = String(body.pais || '');
     return res.status(200).json({
         coincidencias: [
             {
-                latitud: -34.6037,
-                longitud: -58.3816,
+                latitud: -27.4511,
+                longitud: -58.9867,
                 etiqueta: `${direccion}, ${localidad}, ${pais}`,
                 confianza: 0.95
             }
