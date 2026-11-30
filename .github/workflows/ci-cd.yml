@@ -30,6 +30,8 @@ jobs:
           cache: npm
       - name: Instalar dependencias
         run: npm ci
+      - name: Lint (Oxlint; frena ante errores, los avisos solo se muestran)
+        run: npm run lint
       - name: Compilar
         run: npm run build
       - name: Tests, con un minimo de 60% de lineas cubiertas

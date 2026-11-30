@@ -62,6 +62,15 @@ El Módulo 4 (Ubicación y Disponibilidad) es responsable de gestionar y determi
   * Autonomía estricta de persistencia: queda prohibida la consulta o modificación directa sobre tablas pertenencias a otros módulos.
   * *Para ver la guía de configuración de la base de datos, migraciones y convenciones, consultar la [Guía de Supabase en `/supabase`](./supabase/README.md)*.
 
+**Seguridad (autenticación JWT):**
+  * Todas las rutas `/api/v1` exigen `Authorization: Bearer <JWT>` emitido por M1 (`src/middleware/autenticacion.ts`). `/health/live`, `/health/ready` y `/docs` no exigen token.
+  * Se configura con `JWT_SECRETO` (clave compartida, HS256) o `JWT_JWKS_URL` (claves públicas de M1, RS256/ES256); opcionalmente `JWT_EMISOR` y `JWT_AUDIENCIA` (ver `.env.example`).
+  * Mientras M1 no entregue la clave, la autenticación queda **desactivada** y M4 lo avisa al arrancar.
+
+
+**Calidad de código y compilación:**
+  * El CI corre el lint (`npm run lint`, con [Oxlint](https://oxc.rs)), la compilación y los tests con un mínimo de 60% de cobertura en cada PR. Se usa Oxlint y no ESLint porque `typescript-eslint` todavía no es compatible con TypeScript 7, la versión del proyecto.
+  * La carpeta `dist/` (el JavaScript que genera `npm run build`) **no se sube al repositorio** y está en `.gitignore`: se genera en cada compilación, dentro de la imagen de Docker y en el CI. Subirla duplicaría el código, generaría conflictos en cada PR y podría quedar desactualizada respecto de `src/`.
 
 # 4. Contrato de API (OpenAPI Specs)
 
