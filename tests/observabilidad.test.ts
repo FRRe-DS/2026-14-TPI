@@ -201,7 +201,8 @@ describe('Observabilidad', () => {
         await request(app).get('/api/v1/conductores').set('X-Request-ID', 'pedido-con-error');
 
         const delPedido = (await lineasDelLog()).filter(linea => linea.request_id === 'pedido-con-error');
-        const error = delPedido.find(linea => linea.message.startsWith('Error al listar conductores'));
+        // El middleware de errores (logError) registra el mensaje del error original
+        const error = delPedido.find(linea => linea.level === 'ERROR' && linea.message.includes('redis caído'));
         const final = delPedido.find(linea => linea.message === 'Petición HTTP finalizada');
 
         expect(error).toMatchObject({ level: 'ERROR', service: 'm4-g14', trace_id: 'pedido-con-error' });

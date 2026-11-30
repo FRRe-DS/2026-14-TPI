@@ -274,7 +274,7 @@ describe('Métricas', () => {
         redisMock.geosearch.mockResolvedValue([]);
 
         await request(app).put('/api/v1/conductores/9/ubicacion').send({ latitud: -27.45, longitud: -58.98 });
-        await request(app).get('/api/v1/conductores/cercanos?origen_latitud=-27.45&origen_longitud=-58.98');
+        await request(app).get('/api/v1/conductores/cercanos?origen_latitud=-27.45&origen_longitud=-58.98&tipo_vehiculo=AUTO');
 
         redisMock.set.mockResolvedValueOnce('OK');
         await request(app).post(ruta).send({ estado_temporal: 'RESERVADO', solicitud_id: 's1' });
