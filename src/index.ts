@@ -100,6 +100,37 @@ app.put('/api/v1/conductores/:conductor_id/ubicacion', async (req: Request, res:
     try {
         const ubicacionKey = `conductor:${conductor_id}:ubicacion`;
         const activoKey = `conductor:${conductor_id}:activo`;
+                // Leer la ubicación anterior antes de guardar
+        const previa = await trazarRedis('HGETALL', () => redisClient.hgetall(ubicacionKey));
+        const existia = Object.keys(previa).length > 0;
+
+        if (existia && previa.timestamp_ubicacion) {
+            const nuevoTs = Date.parse(timestamp_ubicacion as string);
+            const viejoTs = Date.parse(previa.timestamp_ubicacion);
+
+            // Paquete atrasado: no sobreescribir
+            if (nuevoTs < viejoTs) {
+                return sendProblem(req, res, {
+                    status: 409,
+                    title: 'Conflicto de ubicación',
+                    detail: 'La ubicación recibida es más antigua que la vigente.',
+                    code: 'UBICACION_ATRASADA'
+                });
+            }
+
+            // Mismo timestamp con coordenadas distintas
+            if (
+                nuevoTs === viejoTs &&
+                (Number(previa.latitud) !== latitud || Number(previa.longitud) !== longitud)
+            ) {
+                return sendProblem(req, res, {
+                    status: 409,
+                    title: 'Conflicto de ubicación',
+                    detail: 'Ya existe una ubicación con el mismo timestamp y coordenadas distintas.',
+                    code: 'UBICACION_CONFLICTO'
+                });
+            }
+        }
 
         // Guardar hash de ubicación, agregar a índice geoespacial y marcar activo con TTL
         await trazarRedis('HSET', () => redisClient.hset(ubicacionKey, {
