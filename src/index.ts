@@ -273,7 +273,7 @@ app.get('/api/v1/conductores/cercanos', async (req: Request, res: Response): Pro
     return sendProblem(req, res, {
         status: 500,
         title: 'Error interno',
-        detail: 'No se pudo listar los conductores.',
+        detail: 'No se pudo buscar conductores cercanos.',
     });
     } finally {
         registrarBusquedaCercanos(inicioBusqueda);
@@ -466,8 +466,12 @@ app.get('/api/v1/conductores', async (req: Request, res: Response): Promise<any>
             generado_en: new Date().toISOString()
         });
     } catch (error) {
-        console.error("Error al listar conductores:", error);
-        return res.status(500).json({error: "Error interno al listar conductores"});
+        logError(req, error);
+        return sendProblem(req, res, {
+            status: 500,
+            title: 'Error interno',
+            detail: 'No se pudo listar los conductores.',
+        });
     }
 });
 
