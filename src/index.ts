@@ -12,6 +12,7 @@ import {
     registrarUbicacion, trazarDb, trazarRedis
 } from './observabilidad.js';
 import { requestId } from './middleware/requestId.js';
+import { autenticacion, autenticacionActiva } from './middleware/autenticacion.js';
 import { sendProblem, logError, notFoundHandler, errorHandler } from './errors/problem.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -22,6 +23,9 @@ app.use(observarHttp);
 app.use(requestId);
 app.use(express.json());
 app.use(express.static(path.join(__dirname, '../front')));
+
+// Todas las rutas de negocio exigen JWT de M1 (si está configurado); /health y /docs quedan libres
+app.use('/api/v1', autenticacion);
 
 const PORT = Number(process.env.PORT) || 3000;
 const DATABASE_URL = process.env.DATABASE_URL || "postgresql://postgres:postgres@localhost:5433/postgres";
@@ -484,6 +488,9 @@ app.use(errorHandler);
 if (process.env.NODE_ENV !== 'test') {
     const servidor = app.listen(PORT, () => {
         console.log(`[M4] Servidor TypeScript ejecutándose en el puerto ${PORT}`);
+        if (!autenticacionActiva()) {
+            console.warn('[M4] Autenticación JWT DESACTIVADA: falta configurar JWT_SECRETO o JWT_JWKS_URL');
+        }
     });
     const detener = () => servidor.close(() => {
         void cerrarObservabilidad().catch(() => {
