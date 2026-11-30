@@ -2,9 +2,11 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import request from 'supertest';
 
 //Mock de redis
-const { redisMock } = vi.hoisted(() => ({
+const { redisMock, multiMock } = vi.hoisted(() => ({
     redisMock: {
         hset: vi.fn(),
+        hgetall: vi.fn(),
+        multi: vi.fn(),
         geoadd: vi.fn(),
         set: vi.fn(),
         sadd: vi.fn(),
@@ -14,9 +16,15 @@ const { redisMock } = vi.hoisted(() => ({
         sismember: vi.fn(),
         get: vi.fn(),
         del: vi.fn(),
+    },
+    // Transacción MULTI/EXEC: cada método devuelve la misma cadena
+    multiMock: {
+        hset: vi.fn(),
+        expire: vi.fn(),
+        geoadd: vi.fn(),
+        exec: vi.fn(),
     }
 }));
-
 vi.mock('ioredis', () => ({
     Redis: vi.fn(function () {
         return redisMock;
@@ -42,181 +50,170 @@ import { app } from '../src/index.js';
 
 beforeEach(() => {
     vi.resetAllMocks();
+
+    // Por defecto: no hay ubicación previa y la transacción sale bien
+    redisMock.hgetall.mockResolvedValue({});
+    redisMock.multi.mockReturnValue(multiMock);
+    multiMock.hset.mockReturnValue(multiMock);
+    multiMock.expire.mockReturnValue(multiMock);
+    multiMock.geoadd.mockReturnValue(multiMock);
+    multiMock.exec.mockResolvedValue([[null, 1], [null, 1], [null, 1]]);
 });
 
 describe('PUT/api/v1/conductores/:conductor_id/ubicacion', () => {
-    it('guarda la ubicación del conductor', async () => {
-        const conductorId = '00000000-0000-0000-0000-000000000000';
+    const conductorId = '00000000-0000-0000-0000-000000000000';
+    const ruta = `/api/v1/conductores/${conductorId}/ubicacion`;
+    const datos = {
+        latitud: -27.451,
+        longitud: -58.986,
+        timestamp_ubicacion: '2026-11-08T10:00:00'
+    };
 
-        const datos = {
-            latitud: -27.451,
-            longitud: -58.986,
-            timestamp_ubicacion: '2026-11-08T10:00:00'
-        };
+    it('guarda la primera ubicación y responde 201', async () => {
+        const respuesta = await request(app).put(ruta).send(datos);
 
-        //ACT
-        const respuesta = await request(app)
-            .put(`/api/v1/conductores/${conductorId}/ubicacion`)
-            .send(datos);
-        //------
-
-        expect(respuesta.status).toBe(200);
-
+        expect(respuesta.status).toBe(201);
         expect(respuesta.body.conductor_id).toBe(conductorId);
         expect(respuesta.body.timestamp_ubicacion).toBe(datos.timestamp_ubicacion);
         expect(respuesta.body.vigente).toBe(true);
+        expect(Date.parse(respuesta.body.recibida_en)).not.toBeNaN();
+        expect(Date.parse(respuesta.body.expira_en)).not.toBeNaN();
 
-        //not.toBeNaN porque crea 2 timestamp, entonces las variables si no 
-        //estan vacias es porque se les asignó las generaciones
-        expect(respuesta.body.recibida_en).not.toBeNaN();
-        expect(respuesta.body.expira_en).not.toBeNaN();
-
-        expect(redisMock.hset).toHaveBeenCalledWith(
+        expect(multiMock.hset).toHaveBeenCalledWith(
             `conductor:${conductorId}:ubicacion`,
             {
                 latitud: String(datos.latitud),
                 longitud: String(datos.longitud),
-                timestamp_ubicacion: datos.timestamp_ubicacion
+                timestamp_ubicacion: datos.timestamp_ubicacion,
+                recibida_en: expect.any(String)
             }
         );
-
-        expect(redisMock.geoadd).toHaveBeenCalledWith(
+        expect(multiMock.expire).toHaveBeenCalledWith(
+            `conductor:${conductorId}:ubicacion`,
+            expect.any(Number)
+        );
+        expect(multiMock.geoadd).toHaveBeenCalledWith(
             'conductores_geo',
             datos.longitud,
             datos.latitud,
             conductorId
         );
+        expect(multiMock.exec).toHaveBeenCalledTimes(1);
 
-        expect(redisMock.set).toHaveBeenCalledWith(
-            `conductor:${conductorId}:activo`,
-            '1',
-            'EX',
-            expect.any(Number)
-        );
+        // La clave "activo" ya no existe
+        expect(redisMock.set).not.toHaveBeenCalled();
     });
 
-    it('guarda con la hora actual("no se provee timestap")', async () => {
-        const conductorId = '00000000-0000-0000-0000-000000000000';
+    it('reemplaza una ubicación existente y responde 200', async () => {
+        redisMock.hgetall.mockResolvedValue({
+            latitud: '-27.400',
+            longitud: '-58.900',
+            timestamp_ubicacion: '2026-11-08T09:00:00'
+        });
 
-        const datos = {
-            latitud: -27.451,
-            longitud: -58.986,
-        };
-
-        // ACT
-        const respuesta = await request(app)
-            .put(`/api/v1/conductores/${conductorId}/ubicacion`)
-            .send(datos);
-        //------
+        const respuesta = await request(app).put(ruta).send(datos);
 
         expect(respuesta.status).toBe(200);
-
-        expect(respuesta.body.vigente).toBe(true);
-        expect(respuesta.body.timestamp_ubicacion).not.toBeNaN();
-
-        expect(redisMock.hset).toHaveBeenCalledWith(
-            `conductor:${conductorId}:ubicacion`,
-            expect.objectContaining({timestamp_ubicacion: expect.stringMatching(/\S/)
-            })
-        );
+        expect(multiMock.exec).toHaveBeenCalledTimes(1);
     });
 
-    it('devuelve 500 si falla HSET', async () => {
-        const conductorId = '00000000-0000-0000-0000-000000000000';
-
-        const datos = {
-            latitud: -27.451,
-            longitud: -58.986,
-            timestamp_ubicacion: '2026-11-08T10:00:00'
-        };
-
-        redisMock.hset.mockRejectedValueOnce(undefined);
-
-        // ACT
+    it('devuelve 400 si no se envía timestamp_ubicacion', async () => {
         const respuesta = await request(app)
-            .put(`/api/v1/conductores/${conductorId}/ubicacion`)
-            .send(datos);
-        //------
+            .put(ruta)
+            .send({ latitud: datos.latitud, longitud: datos.longitud });
+
+        expect(respuesta.status).toBe(400);
+        expect(respuesta.headers['content-type']).toContain('application/problem+json');
+        expect(redisMock.multi).not.toHaveBeenCalled();
+    });
+
+    it('devuelve 400 si la latitud está fuera de rango', async () => {
+        const respuesta = await request(app)
+            .put(ruta)
+            .send({ ...datos, latitud: 200 });
+
+        expect(respuesta.status).toBe(400);
+        expect(respuesta.headers['content-type']).toContain('application/problem+json');
+        expect(redisMock.multi).not.toHaveBeenCalled();
+    });
+
+    it('devuelve 400 si la longitud no es un número', async () => {
+        const respuesta = await request(app)
+            .put(ruta)
+            .send({ ...datos, longitud: 'abc' });
+
+        expect(respuesta.status).toBe(400);
+        expect(redisMock.multi).not.toHaveBeenCalled();
+    });
+
+    it('devuelve 409 si el timestamp es más viejo que el guardado', async () => {
+        redisMock.hgetall.mockResolvedValue({
+            latitud: '-27.451',
+            longitud: '-58.986',
+            timestamp_ubicacion: '2026-11-08T10:00:01'
+        });
+
+        const respuesta = await request(app).put(ruta).send(datos);
+
+        expect(respuesta.status).toBe(409);
+        expect(respuesta.headers['content-type']).toContain('application/problem+json');
+        expect(redisMock.multi).not.toHaveBeenCalled();
+    });
+
+    it('devuelve 409 si el timestamp es igual pero las coordenadas difieren', async () => {
+        redisMock.hgetall.mockResolvedValue({
+            latitud: '-27.999',
+            longitud: '-58.986',
+            timestamp_ubicacion: datos.timestamp_ubicacion
+        });
+
+        const respuesta = await request(app).put(ruta).send(datos);
+
+        expect(respuesta.status).toBe(409);
+        expect(redisMock.multi).not.toHaveBeenCalled();
+    });
+
+    it('devuelve 500 si falla la lectura previa en Redis', async () => {
+        redisMock.hgetall.mockRejectedValueOnce(undefined);
+
+        const respuesta = await request(app).put(ruta).send(datos);
 
         expect(respuesta.status).toBe(500);
-
-        // Formato de error RFC 7807 (Problem Details), sin detalles internos
         expect(respuesta.headers['content-type']).toContain('application/problem+json');
         expect(respuesta.body).toMatchObject({
             status: 500,
             title: 'Error interno',
             detail: 'No se pudo actualizar la ubicación.'
         });
-
-        expect(redisMock.hset).toHaveBeenCalledTimes(1);
-        expect(redisMock.geoadd).not.toHaveBeenCalled();
-        expect(redisMock.set).not.toHaveBeenCalled();
+        expect(redisMock.multi).not.toHaveBeenCalled();
     });
 
-    it('devuelve 500 si falla GEOADD', async () => {
-        const conductorId = '00000000-0000-0000-0000-000000000000';
+    it('devuelve 500 si falla la transacción MULTI/EXEC', async () => {
+        multiMock.exec.mockRejectedValueOnce(undefined);
 
-        const datos = {
-            latitud: -27.451,
-            longitud: -58.986,
-            timestamp_ubicacion: '2026-11-08T10:00:00'
-        };
-
-        redisMock.geoadd.mockRejectedValueOnce(undefined);
-
-        // ACT
-        const respuesta = await request(app)
-            .put(`/api/v1/conductores/${conductorId}/ubicacion`)
-            .send(datos);
-        //------
+        const respuesta = await request(app).put(ruta).send(datos);
 
         expect(respuesta.status).toBe(500);
-
-        // Formato de error RFC 7807 (Problem Details), sin detalles internos
         expect(respuesta.headers['content-type']).toContain('application/problem+json');
         expect(respuesta.body).toMatchObject({
             status: 500,
             title: 'Error interno',
             detail: 'No se pudo actualizar la ubicación.'
         });
-
-        expect(redisMock.hset).toHaveBeenCalledTimes(1);
-        expect(redisMock.geoadd).toHaveBeenCalledTimes(1);
-        expect(redisMock.set).not.toHaveBeenCalled();
     });
 
-    it('devuelve 500 si falla SET', async () => {
-        const conductorId = '00000000-0000-0000-0000-000000000000';
+    it('devuelve 500 si un comando de la transacción devuelve error', async () => {
+        multiMock.exec.mockResolvedValueOnce([[null, 1], [new Error('fallo'), null], [null, 1]]);
 
-        const datos = {
-            latitud: -27.451,
-            longitud: -58.986,
-            timestamp_ubicacion: '2026-11-08T10:00:00'
-        };
-
-        redisMock.set.mockRejectedValueOnce(undefined);
-
-        // ACT
-        const respuesta = await request(app)
-            .put(`/api/v1/conductores/${conductorId}/ubicacion`)
-            .send(datos);
-        //------
+        const respuesta = await request(app).put(ruta).send(datos);
 
         expect(respuesta.status).toBe(500);
-
-        // Formato de error RFC 7807 (Problem Details), sin detalles internos
-        expect(respuesta.headers['content-type']).toContain('application/problem+json');
         expect(respuesta.body).toMatchObject({
             status: 500,
             title: 'Error interno',
             detail: 'No se pudo actualizar la ubicación.'
         });
-
-        expect(redisMock.hset).toHaveBeenCalledTimes(1);
-        expect(redisMock.geoadd).toHaveBeenCalledTimes(1);
-        expect(redisMock.set).toHaveBeenCalledTimes(1);
     });
-
 });
 
 describe('PUT/api/v1/conductores/:conductor_id/estado-operativo', () => {
