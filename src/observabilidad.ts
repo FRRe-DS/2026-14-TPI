@@ -72,13 +72,6 @@ export function trazarRedis<T>(comando: string, ejecutar: () => Promise<T>): Pro
     return trazarCliente(comando, { 'db.system': 'redis', 'db.operation': comando }, ejecutar);
 }
 
-// Span de cada consulta a PostgreSQL. db.statement lleva la consulta parametrizada, sin los valores.
-export function trazarDb<T>(operacion: string, tabla: string, consulta: string, ejecutar: () => Promise<T>): Promise<T> {
-    return trazarCliente(`${operacion} ${tabla}`, {
-        'db.system': 'postgresql', 'db.operation': operacion, 'db.sql.table': tabla, 'db.statement': consulta
-    }, ejecutar);
-}
-
 function trazarCliente<T>(nombre: string, atributos: Record<string, string>, ejecutar: () => Promise<T>): Promise<T> {
     if (!sdk || !trace.getActiveSpan()?.isRecording()) return ejecutar();
 

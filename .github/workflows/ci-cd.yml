@@ -60,8 +60,7 @@ jobs:
         run: docker build -t "$IMAGE:ci" .
       - name: Encender el ambiente con observabilidad
         run: |
-          printf 'IMAGE_TAG=ci\nDB_PASSWORD=%s\nGRAFANA_PASSWORD=%s\n' \
-            "$(openssl rand -hex 12)" "$(openssl rand -hex 24)" > deploy/.env
+          printf 'IMAGE_TAG=ci\nGRAFANA_PASSWORD=%s\n' "$(openssl rand -hex 24)" > deploy/.env
           docker compose -f deploy/compose.ambiente.yml -f deploy/observabilidad/compose.observabilidad.yml up -d --wait --wait-timeout 240
       - name: Correr la prueba funcional y verificar la telemetría
         run: |

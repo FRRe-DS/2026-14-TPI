@@ -1,7 +1,6 @@
 import express from 'express';
 import type { Request, Response } from 'express';
 import { Redis } from 'ioredis';
-import { Pool } from 'pg';
 import swaggerUi from 'swagger-ui-express';
 import YAML from 'yamljs';
 import path from 'path';
@@ -9,7 +8,7 @@ import { fileURLToPath } from 'url';
 import { performance } from 'node:perf_hooks';
 import {
     cerrarObservabilidad, observarHttp, registrarBusquedaCercanos, registrarReserva,
-    registrarUbicacion, trazarDb, trazarRedis
+    registrarUbicacion, trazarRedis
 } from './observabilidad.js';
 import { requestId } from './middleware/requestId.js';
 import { autenticacion, autenticacionActiva } from './middleware/autenticacion.js';
@@ -28,7 +27,6 @@ app.use(express.static(path.join(__dirname, '../front')));
 app.use('/api/v1', autenticacion);
 
 const PORT = Number(process.env.PORT) || 3000;
-const DATABASE_URL = process.env.DATABASE_URL || "postgresql://postgres:postgres@localhost:5433/postgres";
 const REDIS_URL = process.env.REDIS_URL || "redis://localhost:6379";
 
 const UBICACION_TTL_SEGUNDOS =
@@ -44,8 +42,7 @@ const IDEMPOTENCIA_TTL_SEGUNDOS =
 const RADIOS_BUSQUEDA_KM = [5, 6.5, 8, 9.5] as const;
 
 
-// Conexiones a PostgreSQL (persistente) y Redis (efímero/geoespacial)
-const pool = new Pool({ connectionString: DATABASE_URL });
+// M4 guarda solo estado temporal (ubicaciones, estado operativo, reservas): todo vive en Redis
 const redisClient = new Redis(REDIS_URL);
 
 // Cargar el archivo OpenAPI
@@ -107,20 +104,14 @@ app.put('/api/v1/conductores/:conductor_id/estado-operativo', async (req: Reques
     try {
         const availableEfectivo = connected ? available : false;
 
-        // Consultar tipo de vehículo desde PostgreSQL
-        let tipoVehiculo = "AUTO";
-        const consultaTipo = "SELECT tipo_vehiculo FROM m4.conductor WHERE id = $1";
-        const dbResult = await trazarDb('SELECT', 'm4.conductor', consultaTipo, () => pool.query(consultaTipo, [conductor_id]));
-        if (dbResult.rows.length > 0) {
-            tipoVehiculo = String(dbResult.rows[0].tipo_vehiculo || "AUTO");
-        }
-
-        const setDisponibles = `conductores:disponibles:${tipoVehiculo}`;
-
+        // M4 no guarda el tipo de vehículo (es un dato de M3, que se validará al buscar cercanos).
+        // Mientras tanto se usa AUTO, el mismo valor que se aplicaba cuando el conductor no estaba en la base.
         if (connected && availableEfectivo) {
-            await trazarRedis('SADD', () => redisClient.sadd(setDisponibles, conductor_id));
+            await trazarRedis('SADD', () => redisClient.sadd('conductores:disponibles:AUTO', conductor_id));
         } else {
-            await trazarRedis('SREM', () => redisClient.srem(setDisponibles, conductor_id));
+            // Se retira de los dos conjuntos porque no se sabe en cuál está
+            await trazarRedis('SREM', () => redisClient.srem('conductores:disponibles:AUTO', conductor_id));
+            await trazarRedis('SREM', () => redisClient.srem('conductores:disponibles:MOTO', conductor_id));
         }
 
         const recibido_en = new Date().toISOString();

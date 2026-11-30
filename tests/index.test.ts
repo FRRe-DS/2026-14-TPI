@@ -24,20 +24,6 @@ vi.mock('ioredis', () => ({
 }));
 //-----
 
-//Mock de la base de datos
-const { poolMock } = vi.hoisted(() => ({
-    poolMock: {
-        query: vi.fn()
-    }
-}));
-
-vi.mock('pg', () => ({
-    Pool: vi.fn(function () {
-        return poolMock;
-    })
-}));
-//-----
- 
 import { app } from '../src/index.js';
 
 beforeEach(() => {
@@ -229,12 +215,6 @@ describe('PUT/api/v1/conductores/:conductor_id/estado-operativo', () => {
             available: true
         };
 
-        poolMock.query.mockResolvedValue({
-            rows: [
-            { tipo_vehiculo: 'MOTO' }
-            ]
-        });
-
         // ACT
         const respuesta = await request(app)
             .put(`/api/v1/conductores/${conductorId}/estado-operativo`)
@@ -248,13 +228,9 @@ describe('PUT/api/v1/conductores/:conductor_id/estado-operativo', () => {
         expect(respuesta.body.connected).toBe(true);
         expect(respuesta.body.available).toBe(true);
 
-        expect(poolMock.query).toHaveBeenCalledWith(
-            "SELECT tipo_vehiculo FROM m4.conductor WHERE id = $1",
-            [conductorId]
-        );
-   
+        // Sin base de datos, M4 no conoce el tipo de vehículo: usa AUTO
         expect(redisMock.sadd).toHaveBeenCalledWith(
-            'conductores:disponibles:MOTO',
+            'conductores:disponibles:AUTO',
             conductorId
         );
 
@@ -264,16 +240,12 @@ describe('PUT/api/v1/conductores/:conductor_id/estado-operativo', () => {
     it('procesa la solicitud sin parametros', async () => {
         const conductorId = '00000000-0000-0000-0000-000000000000';
 
-        poolMock.query.mockResolvedValue({
-            rows: [{ tipo_vehiculo: 'MOTO' }]
-        });
-
         // ACT
         const respuesta = await request(app)
             .put(`/api/v1/conductores/${conductorId}/estado-operativo`)
             .send({});
         //------
-        
+
         expect(respuesta.status).toBe(200);
 
         expect(respuesta.body.conductor_id).toBe(conductorId);
@@ -282,15 +254,8 @@ describe('PUT/api/v1/conductores/:conductor_id/estado-operativo', () => {
         expect(respuesta.body.available).toBe(false);
         expect(respuesta.body.recibido_en.length).toBeGreaterThan(0);
 
-        expect(poolMock.query).toHaveBeenCalledWith(
-            'SELECT tipo_vehiculo FROM m4.conductor WHERE id = $1',
-            [conductorId]
-        );  
-
-        expect(redisMock.srem).toHaveBeenCalledWith(
-            'conductores:disponibles:MOTO',
-            conductorId
-        );
+        expect(redisMock.srem).toHaveBeenCalledWith('conductores:disponibles:AUTO', conductorId);
+        expect(redisMock.srem).toHaveBeenCalledWith('conductores:disponibles:MOTO', conductorId);
 
         expect(redisMock.sadd).not.toHaveBeenCalled();
     });
@@ -304,12 +269,6 @@ describe('PUT/api/v1/conductores/:conductor_id/estado-operativo', () => {
             available: false
         };
 
-        poolMock.query.mockResolvedValue({
-            rows: [
-            { tipo_vehiculo: 'MOTO' }
-            ]
-        });
-
         // ACT
         const respuesta = await request(app)
             .put(`/api/v1/conductores/${conductorId}/estado-operativo`)
@@ -323,17 +282,11 @@ describe('PUT/api/v1/conductores/:conductor_id/estado-operativo', () => {
         expect(respuesta.body.connected).toBe(true);
         expect(respuesta.body.available).toBe(false);
 
-        expect(poolMock.query).toHaveBeenCalledWith(
-            "SELECT tipo_vehiculo FROM m4.conductor WHERE id = $1",
-            [conductorId]
-        );
-
         expect(redisMock.sadd).not.toHaveBeenCalled();
 
-        expect(redisMock.srem).toHaveBeenCalledWith(
-            'conductores:disponibles:MOTO',
-            conductorId
-        );
+        // Se retira de los dos conjuntos porque M4 no sabe en cuál está
+        expect(redisMock.srem).toHaveBeenCalledWith('conductores:disponibles:AUTO', conductorId);
+        expect(redisMock.srem).toHaveBeenCalledWith('conductores:disponibles:MOTO', conductorId);
     });
 
     it('retira conductor(no conectado)', async () => {
@@ -345,18 +298,12 @@ describe('PUT/api/v1/conductores/:conductor_id/estado-operativo', () => {
             available: true
         };
 
-        poolMock.query.mockResolvedValue({
-            rows: [
-            { tipo_vehiculo: 'MOTO' }
-            ]
-        });
-
         // ACT
         const respuesta = await request(app)
             .put(`/api/v1/conductores/${conductorId}/estado-operativo`)
             .send(datos);
         //-----
-        
+
         expect(respuesta.status).toBe(200);
 
         expect(respuesta.body.conductor_id).toBe(conductorId);
@@ -364,91 +311,10 @@ describe('PUT/api/v1/conductores/:conductor_id/estado-operativo', () => {
         expect(respuesta.body.connected).toBe(false);
         expect(respuesta.body.available).toBe(false);
 
-        expect(poolMock.query).toHaveBeenCalledWith(
-            "SELECT tipo_vehiculo FROM m4.conductor WHERE id = $1",
-            [conductorId]
-        );
-
         expect(redisMock.sadd).not.toHaveBeenCalled();
 
-        expect(redisMock.srem).toHaveBeenCalledWith(
-            'conductores:disponibles:MOTO',
-            conductorId
-        );
-    });
-
-    it('utiliza AUTO(querySQL devuelve[])', async () => {
-        const conductorId = '00000000-0000-0000-0000-000000000000';
-
-        const datos = {
-            event_id: 'evento-001',
-            connected: true,
-            available: true
-        };
-
-        poolMock.query.mockResolvedValue({
-            rows: []
-        });
-
-        // ACT
-        const respuesta = await request(app)
-            .put(`/api/v1/conductores/${conductorId}/estado-operativo`)
-            .send(datos);
-        //-----
-
-        expect(respuesta.status).toBe(200);
-
-        expect(respuesta.body.conductor_id).toBe(conductorId);
-        expect(respuesta.body.event_id).toBe('evento-001');
-        expect(respuesta.body.connected).toBe(true);
-        expect(respuesta.body.available).toBe(true);
-
-        expect(poolMock.query).toHaveBeenCalledWith(
-            "SELECT tipo_vehiculo FROM m4.conductor WHERE id = $1",
-            [conductorId]
-        );
-
-        expect(redisMock.sadd).toHaveBeenCalledWith(
-            'conductores:disponibles:AUTO',
-            conductorId);
-
-        expect(redisMock.srem).not.toHaveBeenCalled();
-    });
-
-    it('captura error(SQL falla)', async () => {
-        const conductorId = '00000000-0000-0000-0000-000000000000';
-
-        const datos = {
-            event_id: 'evento-001',
-            connected: true,
-            available: true
-        };
-
-        poolMock.query.mockRejectedValue(undefined);
-
-        // ACT
-        const respuesta = await request(app)
-            .put(`/api/v1/conductores/${conductorId}/estado-operativo`)
-            .send(datos);
-        //-----
-
-        expect(respuesta.status).toBe(500);
-
-        // Formato de error RFC 7807 (Problem Details), sin detalles internos
-        expect(respuesta.headers['content-type']).toContain('application/problem+json');
-        expect(respuesta.body).toMatchObject({
-            status: 500,
-            title: 'Error interno',
-            detail: 'No se pudo actualizar el estado operativo.'
-        });
-
-        expect(poolMock.query).toHaveBeenCalledWith(
-            "SELECT tipo_vehiculo FROM m4.conductor WHERE id = $1",
-            [conductorId]
-        );
-
-        expect(redisMock.sadd).not.toHaveBeenCalled();
-        expect(redisMock.srem).not.toHaveBeenCalled();
+        expect(redisMock.srem).toHaveBeenCalledWith('conductores:disponibles:AUTO', conductorId);
+        expect(redisMock.srem).toHaveBeenCalledWith('conductores:disponibles:MOTO', conductorId);
     });
 
     it('captura error(Redis falla)', async () => {
@@ -459,12 +325,6 @@ describe('PUT/api/v1/conductores/:conductor_id/estado-operativo', () => {
             connected: true,
             available: true
         };
-
-        poolMock.query.mockResolvedValue({
-            rows: [
-            { tipo_vehiculo: 'MOTO' }
-            ]
-        });
 
         redisMock.sadd.mockRejectedValue(undefined);
 
@@ -484,13 +344,8 @@ describe('PUT/api/v1/conductores/:conductor_id/estado-operativo', () => {
             detail: 'No se pudo actualizar el estado operativo.'
         });
 
-        expect(poolMock.query).toHaveBeenCalledWith(
-            "SELECT tipo_vehiculo FROM m4.conductor WHERE id = $1",
-            [conductorId]
-        );
-
         expect(redisMock.sadd).toHaveBeenCalledWith(
-            'conductores:disponibles:MOTO',
+            'conductores:disponibles:AUTO',
             conductorId
         );
 

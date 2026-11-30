@@ -1,7 +1,7 @@
-# Levanta G14 usando su imagen (no compila nada), con su base, sus tablas, Redis y datos de prueba.
+# Levanta G14 usando su imagen (no compila nada), con Redis y datos de prueba.
 #
 # Uso, desde esta carpeta:
-#   1) copiar ambiente.env.example con el nombre .env y completar la contraseña
+#   1) copiar ambiente.env.example con el nombre .env (los valores son opcionales)
 #   2) docker compose -f compose.ambiente.yml up -d
 # Los conductores de prueba vencen a la hora; para recargarlos:
 #   docker compose -f compose.ambiente.yml run --rm seed
@@ -14,11 +14,8 @@ services:
     ports:
       - "${API_PORT:-3000}:3000"
     environment:
-      DATABASE_URL: postgresql://postgres:${DB_PASSWORD}@db:5432/postgres
       REDIS_URL: redis://redis:6379
     depends_on:
-      db:
-        condition: service_healthy
       redis:
         condition: service_healthy
       seed:
@@ -28,22 +25,6 @@ services:
       interval: 10s
       timeout: 5s
       retries: 6
-
-  db:
-    image: postgres:17-alpine
-    restart: unless-stopped
-    environment:
-      POSTGRES_PASSWORD: ${DB_PASSWORD}
-    volumes:
-      # La primera vez crea las tablas con las migraciones del repo, en orden
-      - ../supabase/migrations:/docker-entrypoint-initdb.d:ro
-      - db:/var/lib/postgresql/data
-    healthcheck:
-      # Por TCP, para no darla por lista mientras todavia esta cargando las tablas
-      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres"]
-      interval: 5s
-      timeout: 5s
-      retries: 12
 
   redis:
     image: redis:7-alpine
@@ -64,6 +45,3 @@ services:
     volumes:
       - ./redis/seed.redis:/seed/seed.redis:ro
     command: ["sh", "-c", "grep -v '^[[:space:]]*#' /seed/seed.redis | redis-cli -h redis"]
-
-volumes:
-  db:
