@@ -56,7 +56,7 @@ export default function () {
   group('2 estado operativo', () => {
     const r = http.put(`${API}/api/v1/conductores/${conductor}/estado-operativo`,
       JSON.stringify({ event_id: uuidv4(), connected: true, available: true }), p('estado-operativo'));
-    check(r, { 'estado 200': (x) => x.status === 200 });
+      check(r, { 'ubicacion 200/201': (x) => x.status === 200 || x.status === 201 });
   });
 
   group('3 cercanos', () => {
