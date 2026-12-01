@@ -585,9 +585,7 @@ app.get('/api/v1/conductores/cercanos', async (req: Request, res: Response): Pro
 const LUA_RESERVA_IDEMPOTENTE = `
 -- KEYS[1] = idempotencia:{idempotency_key}
 -- KEYS[2] = conductor:{conductor_id}:reserva
--- KEYS[3] = conductores:disponibles:AUTO
--- KEYS[4] = conductores:disponibles:MOTO
--- KEYS[5] = reserva_cerrada:{conductor_id}:{solicitud_id}
+-- KEYS[3] = reserva_cerrada:{conductor_id}:{solicitud_id}
 -- ARGV[1] = estado_temporal ("RESERVADO" o "LIBERADO")
 -- ARGV[2] = conductor_id
 -- ARGV[3] = solicitud_id
@@ -608,10 +606,10 @@ if redis.call("EXISTS", KEYS[1]) == 1 then
     return {saved_status, "IDEMPOTENT_REPLAY", saved_body}
 end
 
--- 2. Lógica atómica de RESERVADO (conservando estructura actual sin tocar tareas de otro compañero)
+-- 2. Lógica atómica de RESERVADO
 if ARGV[1] == "RESERVADO" then
     -- Una reserva ya liberada (cerrada) no se vuelve a abrir con la misma solicitud
-    if redis.call("EXISTS", KEYS[5]) == 1 then
+    if redis.call("EXISTS", KEYS[3]) == 1 then
         return {"409", "SOLICITUD_YA_CERRADA", ""}
     end
 
@@ -623,12 +621,9 @@ if ARGV[1] == "RESERVADO" then
     else
         redis.call("SET", KEYS[2], ARGV[3], "EX", tonumber(ARGV[7]))
     end
-
-    redis.call("SREM", KEYS[3], ARGV[2])
-    redis.call("SREM", KEYS[4], ARGV[2])
 end
 
--- 3. Lógica atómica de LIBERADO (conservando comportamiento actual)
+-- 3. Lógica atómica de LIBERADO
 if ARGV[1] == "LIBERADO" then
     local current_holder = redis.call("GET", KEYS[2])
     if current_holder and current_holder ~= ARGV[3] then
@@ -638,8 +633,8 @@ if ARGV[1] == "LIBERADO" then
     if current_holder then
         -- Libera la reserva activa y marca la combinación conductor + solicitud como cerrada
         redis.call("DEL", KEYS[2])
-        redis.call("SET", KEYS[5], "1", "EX", tonumber(ARGV[8]))
-    elseif redis.call("EXISTS", KEYS[5]) == 0 then
+        redis.call("SET", KEYS[3], "1", "EX", tonumber(ARGV[8]))
+    elseif redis.call("EXISTS", KEYS[3]) == 0 then
         -- Sin reserva activa ni cerrada: nunca existió una reserva para esta combinación
         return {"404", "RESERVA_NO_ENCONTRADA", ""}
     end
@@ -647,6 +642,11 @@ if ARGV[1] == "LIBERADO" then
 end
 
 -- 4. Construir y guardar la respuesta de idempotencia con TTL de 3 horas
+local status_code = "200"
+if ARGV[1] == "RESERVADO" then
+    status_code = "201"
+end
+
 local response_json = cjson.encode({
     conductor_id = ARGV[2],
     solicitud_id = ARGV[3],
@@ -658,12 +658,12 @@ local response_json = cjson.encode({
 
 redis.call("HSET", KEYS[1],
     "request_hash", ARGV[4],
-    "status_code", "200",
+    "status_code", status_code,
     "response_body", response_json
 )
 redis.call("EXPIRE", KEYS[1], tonumber(ARGV[8]))
 
-return {"200", "OK", response_json}
+return {status_code, "OK", response_json}
 `;
 
 app.post('/api/v1/conductores/:conductor_id/reserva', async (req: Request, res: Response): Promise<any> => {
@@ -718,15 +718,13 @@ app.post('/api/v1/conductores/:conductor_id/reserva', async (req: Request, res: 
     const actualizado_en = new Date().toISOString();
     const expira_en = new Date(Date.now() + HOLD_DURACION_SEGUNDOS * 1000).toISOString();
 
-    try {
+    try {   
         // 4. Ejecución atómica en Redis mediante Script Lua
         const result = (await redisClient.eval(
             LUA_RESERVA_IDEMPOTENTE,
-            5,
+            3,
             `idempotencia:${idempotencyKey}`,
             `conductor:${conductor_id}:reserva`,
-            'conductores:disponibles:AUTO',
-            'conductores:disponibles:MOTO',
             `reserva_cerrada:${conductor_id}:${solicitud_id}`,
             estado_temporal,
             conductor_id,
