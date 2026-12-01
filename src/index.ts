@@ -440,79 +440,198 @@ if (idsVencidos.length > 0) {
 
 
 // RESERVA TEMPORAL O LIBERACIÓN
+const LUA_RESERVA_IDEMPOTENTE = `
+-- KEYS[1] = idempotencia:{idempotency_key}
+-- KEYS[2] = conductor:{conductor_id}:reserva
+-- KEYS[3] = conductores:disponibles:AUTO
+-- KEYS[4] = conductores:disponibles:MOTO
+-- ARGV[1] = estado_temporal ("RESERVADO" o "LIBERADO")
+-- ARGV[2] = conductor_id
+-- ARGV[3] = solicitud_id
+-- ARGV[4] = request_hash (SHA-256)
+-- ARGV[5] = actualizado_en (ISO)
+-- ARGV[6] = expira_en (ISO)
+-- ARGV[7] = hold_ttl (600)
+-- ARGV[8] = idempotencia_ttl (10800)
+
+-- 1. Verificar si la Idempotency-Key ya existe
+if redis.call("EXISTS", KEYS[1]) == 1 then
+    local saved_hash = redis.call("HGET", KEYS[1], "request_hash")
+    if saved_hash ~= ARGV[4] then
+        return {"422", "IDEMPOTENCY_PAYLOAD_MISMATCH", ""}
+    end
+    local saved_status = redis.call("HGET", KEYS[1], "status_code")
+    local saved_body = redis.call("HGET", KEYS[1], "response_body")
+    return {saved_status, "IDEMPOTENT_REPLAY", saved_body}
+end
+
+-- 2. Lógica atómica de RESERVADO (conservando estructura actual sin tocar tareas de otro compañero)
+if ARGV[1] == "RESERVADO" then
+    local current_holder = redis.call("GET", KEYS[2])
+    if current_holder then
+        if current_holder ~= ARGV[3] then
+            return {"409", "CONDUCTOR_RESERVADO", ""}
+        end
+    else
+        redis.call("SET", KEYS[2], ARGV[3], "EX", tonumber(ARGV[7]))
+    end
+
+    redis.call("SREM", KEYS[3], ARGV[2])
+    redis.call("SREM", KEYS[4], ARGV[2])
+end
+
+-- 3. Lógica atómica de LIBERADO (conservando comportamiento actual)
+if ARGV[1] == "LIBERADO" then
+    local current_holder = redis.call("GET", KEYS[2])
+    if current_holder and current_holder ~= ARGV[3] then
+        return {"409", "SOLICITUD_NO_COINCIDE", ""}
+    end
+    redis.call("DEL", KEYS[2])
+end
+
+-- 4. Construir y guardar la respuesta de idempotencia con TTL de 3 horas
+local response_json = cjson.encode({
+    conductor_id = ARGV[2],
+    solicitud_id = ARGV[3],
+    estado_temporal = ARGV[1],
+    actualizado_en = ARGV[5],
+    expira_en = ARGV[6],
+    idempotente = false
+})
+
+redis.call("HSET", KEYS[1],
+    "request_hash", ARGV[4],
+    "status_code", "200",
+    "response_body", response_json
+)
+redis.call("EXPIRE", KEYS[1], tonumber(ARGV[8]))
+
+return {"200", "OK", response_json}
+`;
+
 app.post('/api/v1/conductores/:conductor_id/reserva', async (req: Request, res: Response): Promise<any> => {
     const conductor_id = String(req.params.conductor_id);
+
+    // 1. Header Idempotency-Key obligatorio (400 si falta)
+    const rawIdempotencyKey = req.header('Idempotency-Key');
+    const idempotencyKey = typeof rawIdempotencyKey === 'string' ? rawIdempotencyKey.trim() : '';
+    if (!idempotencyKey) {
+        return sendProblem(req, res, {
+            status: 400,
+            type: '/errores/idempotency-key-requerida',
+            title: 'Header Idempotency-Key obligatorio',
+            detail: 'Debe enviar una clave única en el header Idempotency-Key.',
+            code: 'IDEMPOTENCY_KEY_REQUERIDA'
+        });
+    }
+
+    // 2. Validar body: estado_temporal (en mayúsculas) y solicitud_id obligatorios (400 si fallan)
     const body = req.body || {};
     const rawEstado = body.estado_temporal;
     const rawSol = body.solicitud_id;
 
-    const estado_temporal = typeof rawEstado === 'string' ? rawEstado : (Array.isArray(rawEstado) ? String(rawEstado[0]) : '');
-    const solicitud_id = typeof rawSol === 'string' ? rawSol : (Array.isArray(rawSol) ? String(rawSol[0]) : String(rawSol ?? ''));
+    const estado_temporal = (
+        typeof rawEstado === 'string'
+            ? rawEstado
+            : (Array.isArray(rawEstado) ? String(rawEstado[0]) : '')
+    ).trim().toUpperCase();
 
-    const reservaKey = `conductor:${conductor_id}:reserva`;
-    const setAuto = 'conductores:disponibles:AUTO';
-    const setMoto = 'conductores:disponibles:MOTO';
+    const solicitud_id = (
+        typeof rawSol === 'string'
+            ? rawSol
+            : (Array.isArray(rawSol) ? String(rawSol[0]) : '')
+    ).trim();
+
+    if ((estado_temporal !== 'RESERVADO' && estado_temporal !== 'LIBERADO') || !solicitud_id) {
+        return sendProblem(req, res, {
+            status: 400,
+            type: '/errores/datos-reserva-invalidos',
+            title: 'Datos de reserva inválidos',
+            detail: 'estado_temporal debe ser RESERVADO o LIBERADO y solicitud_id es obligatorio.',
+            code: 'VALIDACION_RESERVA'
+        });
+    }
+
+    // 3. Calcular Hash SHA-256 del pedido (conductor, estado y solicitud)
+    const requestHash = crypto
+        .createHash('sha256')
+        .update(JSON.stringify({ conductor_id, estado_temporal, solicitud_id }))
+        .digest('hex');
+
+    const actualizado_en = new Date().toISOString();
+    const expira_en = new Date(Date.now() + HOLD_DURACION_SEGUNDOS * 1000).toISOString();
 
     try {
-        if (estado_temporal === 'RESERVADO') {
-            // SET NX con expiración de 10 minutos (atómico)
-            const result = await trazarRedis('SET', () => redisClient.set(reservaKey, solicitud_id, 'EX', HOLD_DURACION_SEGUNDOS, 'NX'));
-            let repetida = false;
-            if (!result) {
-                const currentHolder = await trazarRedis('GET', () => redisClient.get(reservaKey));
-                if (currentHolder && currentHolder !== solicitud_id) {
-                    registrarReserva('conflicto');
-                    return sendProblem(req, res, {
-                        status: 409,
-                        type: '/errores/conductor-reservado',
-                        title: 'Conductor no disponible para reserva',
-                        detail: 'El conductor ya está reservado por otra solicitud.',
-                        code: 'CONDUCTOR_RESERVADO',
-                    });
-                }
-                repetida = currentHolder === solicitud_id;
-            }
-            // Retirar temporalmente de disponibles
-            await trazarRedis('SREM', () => redisClient.srem(setAuto, conductor_id));
-            await trazarRedis('SREM', () => redisClient.srem(setMoto, conductor_id));
-            if (result) registrarReserva('creada');
-            else if (repetida) registrarReserva('idempotente');
-
-        } else if (estado_temporal === 'LIBERADO') {
-            const currentHolder = await trazarRedis('GET', () => redisClient.get(reservaKey));
-            if (currentHolder && currentHolder !== solicitud_id) {
-                registrarReserva('conflicto');
-                return sendProblem(req, res, {
-                    status: 409,
-                    type: '/errores/conflicto-reserva',
-                    title: 'Conflicto al liberar',
-                    detail: 'La solicitud_id no coincide con la reserva actual.',
-                    code: 'SOLICITUD_NO_COINCIDE',
-                });
-            }
-            const eliminadas = await trazarRedis('DEL', () => redisClient.del(reservaKey));
-            if (eliminadas > 0) registrarReserva('liberada');
-        }
-
-        const actualizado_en = new Date().toISOString();
-        const expira_en = new Date(Date.now() + HOLD_DURACION_SEGUNDOS * 1000).toISOString();
-
-        return res.status(200).json({
+        // 4. Ejecución atómica en Redis mediante Script Lua
+        const result = (await redisClient.eval(
+            LUA_RESERVA_IDEMPOTENTE,
+            4,
+            `idempotencia:${idempotencyKey}`,
+            `conductor:${conductor_id}:reserva`,
+            'conductores:disponibles:AUTO',
+            'conductores:disponibles:MOTO',
+            estado_temporal,
             conductor_id,
             solicitud_id,
-            estado_temporal,
+            requestHash,
             actualizado_en,
             expira_en,
-            idempotente: false
-        });
+            String(HOLD_DURACION_SEGUNDOS),
+            String(IDEMPOTENCIA_TTL_SEGUNDOS)
+        )) as [string, string, string];
+
+        const statusCode = Number(result[0]);
+        const code = result[1];
+        const rawJson = result[2];
+
+        // 5a. Misma Idempotency-Key con distinto payload -> 422
+        if (code === 'IDEMPOTENCY_PAYLOAD_MISMATCH') {
+            return sendProblem(req, res, {
+                status: 422,
+                type: '/errores/idempotencia-conflicto',
+                title: 'Idempotency-Key reutilizada con payload diferente',
+                detail: 'La clave de idempotencia ya fue utilizada con otros parámetros.',
+                code: 'IDEMPOTENCY_PAYLOAD_MISMATCH'
+            });
+        }
+
+        // 5b. Conflictos de reserva existentes -> 409
+        if (code === 'CONDUCTOR_RESERVADO') {
+            return sendProblem(req, res, {
+                status: 409,
+                type: '/errores/conductor-reservado',
+                title: 'Conductor no disponible para reserva',
+                detail: 'El conductor ya está reservado por otra solicitud.',
+                code: 'CONDUCTOR_RESERVADO'
+            });
+        }
+
+        if (code === 'SOLICITUD_NO_COINCIDE') {
+            return sendProblem(req, res, {
+                status: 409,
+                type: '/errores/conflicto-reserva',
+                title: 'Conflicto al liberar',
+                detail: 'La solicitud_id no coincide con la reserva actual.',
+                code: 'SOLICITUD_NO_COINCIDE'
+            });
+        }
+
+        // 5c. Respuesta exitosa o replay idempotente
+        const parsed = JSON.parse(rawJson);
+        if (code === 'IDEMPOTENT_REPLAY') {
+            parsed.idempotente = true;
+        }
+
+        return res.status(statusCode).json(parsed);
     } catch (error) {
-    logError(req, error);
-    return sendProblem(req, res, {
-        status: 500,
-        title: 'Error interno',
-        detail: 'No se pudo realizar la reserva',
-    });
-}
+        console.error('Error en reserva temporal:', error);
+        return sendProblem(req, res, {
+            status: 500,
+            type: '/errores/interno',
+            title: 'Error interno',
+            detail: 'Error interno al procesar reserva.'
+        });
+    }
 });
 
 
