@@ -9,12 +9,16 @@ name: m4-g14
 
 services:
   api:
+    build:
+      context: ..
+      dockerfile: Dockerfile
     image: ghcr.io/frre-ds/m4-g14:${IMAGE_TAG:-latest}
     restart: unless-stopped
     ports:
       - "${API_PORT:-3000}:3000"
     environment:
       REDIS_URL: redis://redis:6379
+      ORS_API_KEY: ${ORS_API_KEY}
     depends_on:
       redis:
         condition: service_healthy

@@ -14,6 +14,7 @@ import {
 import { requestId, REQUEST_ID_HEADER } from './middleware/requestId.js';
 import { autenticacion, autenticacionActiva } from './middleware/autenticacion.js';
 import { sendProblem, logError, notFoundHandler, errorHandler } from './errors/problem.js';
+import { calcularRutaORS, geocodificarDireccionORS } from './mapas.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -983,123 +984,65 @@ app.post('/api/v1/conductores/:conductor_id/reserva', async (req: Request, res: 
 });
 
 
-// ESTIMACIÓN DE RUTAS
-app.get('/api/v1/rutas/estimacion', (req: Request, res: Response) => {
-    const errorCoord =
-        validarCoordenadaQuery(req.query.origen_latitud, 'origen_latitud', -90, 90) ??
-        validarCoordenadaQuery(req.query.origen_longitud, 'origen_longitud', -180, 180) ??
-        validarCoordenadaQuery(req.query.destino_latitud, 'destino_latitud', -90, 90) ??
-        validarCoordenadaQuery(req.query.destino_longitud, 'destino_longitud', -180, 180);
+// ============================================================================
+// 5. ESTIMACIÓN DE RUTAS, GEOCODIFICACIÓN Y HEALTHCHECKS
+// ============================================================================
+app.get('/api/v1/rutas/estimacion', async (req: Request, res: Response): Promise<any> => {
+    const origenLat = parseFloat(String(req.query.origen_latitud ?? 'NaN'));
+    const origenLon = parseFloat(String(req.query.origen_longitud ?? 'NaN'));
+    const destinoLat = parseFloat(String(req.query.destino_latitud ?? 'NaN'));
+    const destinoLon = parseFloat(String(req.query.destino_longitud ?? 'NaN'));
+    const tipoVehiculo = String(req.query.tipo_vehiculo ?? 'AUTO').toUpperCase();
 
-    if (errorCoord) {
-        return sendProblem(req, res, {
-            status: 400,
-            title: 'Solicitud inválida',
-            detail: errorCoord
-        });
+    if (
+        !Number.isFinite(origenLat) || origenLat < -90 || origenLat > 90 ||
+        !Number.isFinite(origenLon) || origenLon < -180 || origenLon > 180 ||
+        !Number.isFinite(destinoLat) || destinoLat < -90 || destinoLat > 90 ||
+        !Number.isFinite(destinoLon) || destinoLon < -180 || destinoLon > 180
+    ) {
+        return sendProblem(
+            req,
+            res,
+            {
+                status: 400,
+                title: 'Coordenadas de origen o destino inválidas',
+                detail: 'Se requieren origen_latitud, origen_longitud, destino_latitud y destino_longitud válidos.'
+            }
+        );
     }
 
-    const qTipo = req.query.tipo_vehiculo;
-    if (qTipo !== undefined) {
-        if (typeof qTipo !== 'string' || qTipo.trim() === '') {
-            return sendProblem(req, res, {
-                status: 400,
-                title: 'Solicitud inválida',
-                detail: 'tipo_vehiculo debe ser AUTO o MOTO.'
-            });
-        }
-        const tipoNormalizado = qTipo.trim().toUpperCase();
-        if (tipoNormalizado !== 'AUTO' && tipoNormalizado !== 'MOTO') {
-            return sendProblem(req, res, {
-                status: 400,
-                title: 'Solicitud inválida',
-                detail: 'tipo_vehiculo debe ser AUTO o MOTO.'
-            });
-        }
-    }
+    const resultado = await calcularRutaORS(
+        origenLat,
+        origenLon,
+        destinoLat,
+        destinoLon,
+        tipoVehiculo
+    );
 
-    res.setHeader('Cache-Control', 'no-store');
-    return res.status(200).json({
-        distancia_estimada_km: 6.8,
-        eta_minutos: 18,
-        calculado_en: new Date().toISOString(),
-        fuente: 'estimacion_local'
-    });
+    return res.status(200).json(resultado);
 });
 
+app.post('/api/v1/geocodificaciones', async (req: Request, res: Response): Promise<any> => {
+    const body = req.body || {};
+    const direccion = String(body.direccion ?? '').trim();
+    const localidad = String(body.localidad ?? 'Resistencia').trim();
+    const pais = String(body.pais ?? 'Argentina').trim();
 
-// GEOCODIFICACIÓN
-const CAMPOS_GEOCODIFICACION = new Set(['direccion', 'localidad', 'pais']);
-
-app.post('/api/v1/geocodificaciones', (req: Request, res: Response) => {
-    const body = req.body;
-
-    if (!esObjetoJson(body)) {
-        return sendProblem(req, res, {
-            status: 400,
-            title: 'Solicitud inválida',
-            detail: 'El cuerpo debe ser un objeto JSON.'
-        });
-    }
-
-    const campoAjeno = Object.keys(body).find(campo => !CAMPOS_GEOCODIFICACION.has(campo));
-    if (campoAjeno) {
-        return sendProblem(req, res, {
-            status: 400,
-            title: 'Solicitud inválida',
-            detail: `El campo ${campoAjeno} no está permitido.`
-        });
-    }
-
-    if (typeof body.direccion !== 'string') {
-        return sendProblem(req, res, {
-            status: 400,
-            title: 'Solicitud inválida',
-            detail: 'direccion es obligatoria y debe tener entre 1 y 300 caracteres.'
-        });
-    }
-    const direccion = body.direccion.trim();
-    if (direccion.length < 1 || direccion.length > 300) {
-        return sendProblem(req, res, {
-            status: 400,
-            title: 'Solicitud inválida',
-            detail: 'direccion es obligatoria y debe tener entre 1 y 300 caracteres.'
-        });
-    }
-
-    if (typeof body.pais !== 'string' || !/^[A-Za-z]{2}$/.test(body.pais.trim())) {
-        return sendProblem(req, res, {
-            status: 400,
-            title: 'Solicitud inválida',
-            detail: 'pais es obligatorio y debe ser un código ISO 3166-1 alfa-2 de 2 letras (ej. AR).'
-        });
-    }
-    const pais = body.pais.trim().toUpperCase();
-
-    let localidad = 'Resistencia';
-    if (body.localidad !== undefined) {
-        if (typeof body.localidad !== 'string' || body.localidad.trim().length > 120) {
-            return sendProblem(req, res, {
-                status: 400,
-                title: 'Solicitud inválida',
-                detail: 'localidad debe ser un texto de hasta 120 caracteres.'
-            });
-        }
-        if (body.localidad.trim() !== '') {
-            localidad = body.localidad.trim();
-        }
-    }
-
-    return res.status(200).json({
-        coincidencias: [
+    if (!direccion) {
+        return sendProblem(
+            req,
+            res,
             {
-                latitud: -27.4511,
-                longitud: -58.9867,
-                etiqueta: `${direccion}, ${localidad}, ${pais}`,
-                confianza: 0.95
+                status: 400,
+                type: '/errores/direccion-invalida',
+                title: 'Dirección requerida',
+                detail: 'El campo direccion es obligatorio para geocodificar.'
             }
-        ]
-    });
+        );
+    }
+
+    const coincidencias = await geocodificarDireccionORS(direccion, localidad, pais);
+    return res.status(200).json({ coincidencias });
 });
 
 // ENDPOINTS DE SALUD 
