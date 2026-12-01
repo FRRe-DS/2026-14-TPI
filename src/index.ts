@@ -307,42 +307,119 @@ app.get('/api/v1/conductores/cercanos', async (req: Request, res: Response): Pro
 
     const inicioBusqueda = performance.now();
     try {
-        // Búsqueda geoespacial en Redis ordenada por distancia ascendente
-        const resultados: any = await trazarRedis('GEOSEARCH', () => redisClient.geosearch(
-            'conductores_geo',
-            'FROMLONLAT', origenLon, origenLat,
-            'BYRADIUS', radioKm, 'km',
-            'ASC', 'WITHDIST'
-        ));
+        const radiosBusqueda = [5, 6.5, 8, 9.5];
+        let radioKm = radiosBusqueda[radiosBusqueda.length - 1];
 
-        const setDisponibles = `conductores:disponibles:${tipoVehiculo}`;
+        // Evita revisar dos veces al mismo conductor si se amplía el radio
+        const idsRevisados = new Set<string>();
+
         const conductores: Array<{
-            conductor_id: string;
-            distancia_origen_km: number;
-            eta_retiro_minutos: number;
-            tipo_vehiculo: string;
-        }> = [];
+        conductor_id: string;
+        distancia_origen_km: number;
+        eta_retiro_minutos: number;
+        tipo_vehiculo: string;
+    }> = [];
 
-        if (Array.isArray(resultados)) {
-            for (const item of resultados) {
-                const conductorId = String(item[0]);
-                const distancia = parseFloat(String(item[1]));
+    // radios progresivos
+    for (const radioActual of radiosBusqueda) {
+    radioKm = radioActual;
 
-                // Validar que esté activo (TTL vigente), disponible en el set y sin reserva temporal
-                const isActivo = await trazarRedis('EXISTS', () => redisClient.exists(`conductor:${conductorId}:activo`));
-                const isDisponible = await trazarRedis('SISMEMBER', () => redisClient.sismember(setDisponibles, conductorId));
-                const isReservado = await trazarRedis('EXISTS', () => redisClient.exists(`conductor:${conductorId}:reserva`));
+    const resultados: any = await trazarRedis('GEOSEARCH', () =>
+      redisClient.geosearch(
+        'conductores_geo',
+        'FROMLONLAT',
+        origenLon,
+        origenLat,
+        'BYRADIUS',
+        radioKm,
+        'km',
+        'ASC',
+        'WITHDIST'
+      )
+    );
 
-                if (isActivo && isDisponible && !isReservado) {
-                    conductores.push({
-                        conductor_id: conductorId,
-                        distancia_origen_km: Number(distancia.toFixed(2)),
-                        eta_retiro_minutos: Math.max(1, Math.round(distancia * 3)),
-                        tipo_vehiculo: tipoVehiculo
-                    });
-                }
-            }
-        }
+    if (!Array.isArray(resultados) || resultados.length === 0) {
+      continue;
+    }
+
+    // conductores que todavia no evaluamos en un radio menor
+    const candidatosNuevos: Array<{ conductorId: string; distancia: number }> = [];
+    for (const item of resultados) {
+      const conductorId = String(item[0]);
+      const distancia = parseFloat(String(item[1]));
+
+      if (!idsRevisados.has(conductorId) && !Number.isNaN(distancia)) {
+        idsRevisados.add(conductorId);
+        candidatosNuevos.push({ conductorId, distancia });
+      }
+    }
+
+    if (candidatosNuevos.length === 0) {
+      continue;
+    }
+
+    // cola de todas las consultas y mandamos en un solo viaje
+    const pipe = redisClient.pipeline();
+
+    for (const cand of candidatosNuevos) {
+      pipe.exists(`conductor:${cand.conductorId}:ubicacion`);
+
+      pipe.hgetall(`conductor:${cand.conductorId}:estado`);
+
+      pipe.exists(`conductor:${cand.conductorId}:reserva`);
+    }
+
+    const resultadosPipe = await trazarRedis('PIPELINE', () => pipe.exec());
+
+    const idsVencidos: string[] = [];
+
+    for (let i = 0; i < candidatosNuevos.length; i++) {
+      const cand = candidatosNuevos[i];
+      const base = i * 3;
+
+      const [errUbic, existeUbic] = resultadosPipe?.[base] ?? [null, 0];
+      const [errEstado, estadoHash] = resultadosPipe?.[base + 1] ?? [null, {}];
+      const [errReserva, existeReserva] = resultadosPipe?.[base + 2] ?? [null, 0];
+
+      if (errUbic || errEstado || errReserva) {
+        continue;
+      }
+
+      const ubicacionVigente = Number(existeUbic) === 1;
+  if (!ubicacionVigente) {
+    idsVencidos.push(cand.conductorId);
+    continue; // No es candidato válido; ya quedó anotado para borrarlo de conductores:geo
+  }
+
+  const estado = (estadoHash ?? {}) as Record<string, string>;
+  const estaConectado = estado.connected === 'true';
+  const estaDisponible = estado.available === 'true';
+  const estaReservado = Number(existeReserva) === 1;
+
+  if (estaConectado && estaDisponible && !estaReservado) {
+    const etaMinutos = Math.max(1, Math.round(cand.distancia * 3));
+
+    conductores.push({
+      conductor_id: cand.conductorId,
+      distancia_origen_km: cand.distancia,
+      eta_retiro_minutos: etaMinutos,
+      tipo_vehiculo: String(tipoVehiculo),
+    });
+  }
+}
+
+// Limpieza perezosa: si hubo conductores con TTL vencido, los sacamos de conductores:geo
+if (idsVencidos.length > 0) {
+  await trazarRedis('ZREM', () =>
+    redisClient.zrem("conductores_geo", ...idsVencidos)
+  );
+}
+
+    // si se encuentran candidatos en este radio, cortamos el for
+    if (conductores.length > 0) {
+      break;
+    }
+  }
 
         res.setHeader('Cache-Control', 'no-store');
 
