@@ -206,67 +206,7 @@ describe('PUT/api/v1/conductores/:conductor_id/ubicacion', () => {
 });
 
 // Los tests de PUT estado-operativo están en tests/estado-operativo.test.ts
-
-describe('GET/api/v1/rutas/estimacion', () => {
-    it('crea calculado_en', async () => {
-        // ACT
-        const respuesta = await request(app)
-            .get('/api/v1/rutas/estimacion');
-        //----
-
-        expect(respuesta.status).toBe(200);
-        //que no tenga 0 caracteres
-        expect(respuesta.body.calculado_en.length).toBeGreaterThan(1);
-
-        expect(respuesta.body.distancia_estimada_km).toBe(6.8);
-        expect(respuesta.body.eta_minutos).toBe(18);
-        expect(respuesta.body.fuente).toBe('estimacion_local');
-
-        expect(Date.parse(respuesta.body.calculado_en)).not.toBeNaN();
-    });
-});
-
-describe('POST/api/v1/geocodificaciones', () => {
-    it('rellena etiqueta con datos', async () => {
-        const datos = {
-            direccion: 'Av. 9 de Julio 100',
-            localidad: 'Resistencia',
-            pais: 'Argentina'
-        };
-
-        // ACT
-        const respuesta = await request(app)
-            .post('/api/v1/geocodificaciones')
-            .send(datos);
-        //-----
-
-        // La geocodificación simulada devuelve coordenadas de Resistencia
-        expect(respuesta.status).toBe(200);
-        expect(respuesta.body.coincidencias[0]).toEqual({
-            latitud: -27.4511,
-            longitud: -58.9867,
-            etiqueta: 'Av. 9 de Julio 100, Resistencia, Argentina',
-            confianza: 0.95
-        });
-    });
-
-    it('Utiliza valores predefinidos(no se le pasan datos)', async () => {
-        const datos = {};
-
-        // ACT
-        const respuesta = await request(app)
-            .post('/api/v1/geocodificaciones')
-            .send(datos);
-        //------
-        
-        expect(respuesta.status).toBe(200);
-        
-        //La etiqueta siempre crea las ","; la localidad por defecto es Resistencia
-        expect(respuesta.body.coincidencias[0].etiqueta).toBe(
-            ', Resistencia, '
-        );
-    });
-});
+// Los tests de Estimaciones y Geodecodificación están en tests/mapas.test.ts y ors-externo.test.ts
 
 describe('GET/api/v1/conductores/cercanos', () => {
     it('devuelve conductores activos, disponibles y sin reserva', async () => {
