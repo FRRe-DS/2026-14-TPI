@@ -11,7 +11,7 @@ import {
     cerrarObservabilidad, observarHttp, registrarBusquedaCercanos, registrarReserva,
     registrarUbicacion, trazarRedis
 } from './observabilidad.js';
-import { requestId } from './middleware/requestId.js';
+import { requestId, REQUEST_ID_HEADER } from './middleware/requestId.js';
 import { autenticacion, autenticacionActiva } from './middleware/autenticacion.js';
 import { sendProblem, logError, notFoundHandler, errorHandler } from './errors/problem.js';
 import crypto from 'node:crypto';
@@ -149,7 +149,7 @@ app.put('/api/v1/conductores/:conductor_id/estado-operativo', async (req: Reques
         .digest('hex');
 
     try {
-        // Idempotencia: el mismo event_id con el mismo body devuelve la respuesta original sin reprocesar
+        // El mismo event_id con el mismo body devuelve la respuesta original sin reprocesar
         if (eventoKey) {
             const previo = await trazarRedis('GET', () => redisClient.get(eventoKey));
             if (previo) {
@@ -167,10 +167,10 @@ app.put('/api/v1/conductores/:conductor_id/estado-operativo', async (req: Reques
         }
 
         const recibido_en = new Date().toISOString();
-        // Si M3 no informa timestamp_evento, se usa la hora de recepción
+        // Si M3 no informa timestamp_evento, se usa la hora actual
         const timestamp_evento = body.timestamp_evento ? new Date(body.timestamp_evento).toISOString() : recibido_en;
 
-        // Control de orden: un evento más viejo que el estado vigente no lo sobreescribe
+        // Control de orden, un evento más viejo que el estado vigente no lo sobreescribe
         const vigente = await trazarRedis('HGETALL', () => redisClient.hgetall(estadoKey));
         const existe = Boolean(vigente && Object.keys(vigente).length > 0);
         if (existe && vigente.timestamp_evento && Date.parse(timestamp_evento) < Date.parse(vigente.timestamp_evento)) {
@@ -190,7 +190,7 @@ app.put('/api/v1/conductores/:conductor_id/estado-operativo', async (req: Reques
             recibido_en,
         }));
 
-        // 201 si es la primera proyección operativa del conductor; 200 si reemplaza una existente
+        // 201 si es la primera vez; 200 si reemplaza una existente
         const status = existe ? 200 : 201;
         const respuesta = {
             conductor_id,
@@ -218,6 +218,125 @@ app.put('/api/v1/conductores/:conductor_id/estado-operativo', async (req: Reques
     }
 });
 
+
+interface VehiculoM3 {
+    id?: unknown;
+    tipo?: unknown;
+    habilitacion?: unknown;
+}
+
+interface ConductorM3 {
+    id?: unknown;
+    habilitacion?: unknown;
+    id_vehiculo_activo?: unknown;
+    vehiculos?: unknown;
+}
+
+class M3UnavailableError extends Error {
+    constructor(message: string) {
+        super(message);
+        this.name = 'M3UnavailableError';
+    }
+}
+
+// M3 devuelve la habilitación en español ('APROBADA'),
+// mientras que M4 la menciona en inglés ('APPROVED').
+// Aceptamos ambos para evitar acoplarse a un cambio de idioma sin exponer el campo en la respuesta de M4.
+function esHabilitacionAprobada(valor: unknown): boolean {
+    if (typeof valor !== 'string') return false;
+    const normalizada = valor.trim().toUpperCase();
+    return normalizada === 'APROBADA' || normalizada === 'APPROVED';
+}
+
+function esConductorValidoEnM3(
+    conductor: ConductorM3 | null,
+    tipoVehiculoPedido: string
+): boolean {
+    if (!conductor) return false;
+    if (!esHabilitacionAprobada(conductor.habilitacion)) return false;
+
+    if (typeof conductor.id_vehiculo_activo !== 'string' || conductor.id_vehiculo_activo.trim() === '') {
+        return false;
+    }
+
+    if (!Array.isArray(conductor.vehiculos)) {
+        return false;
+    }
+
+    const vehiculoActivo = conductor.vehiculos.find((v): v is VehiculoM3 => (
+        Boolean(v) &&
+        typeof v === 'object' &&
+        (v as VehiculoM3).id === conductor.id_vehiculo_activo
+    ));
+
+    if (!vehiculoActivo) return false;
+
+    const tipoValido =
+        typeof vehiculoActivo.tipo === 'string' &&
+        vehiculoActivo.tipo.trim().toUpperCase() === tipoVehiculoPedido;
+
+    return tipoValido && esHabilitacionAprobada(vehiculoActivo.habilitacion);
+}
+
+async function consultarConductoresM3(
+    ids: string[],
+    requestIdActual: string
+): Promise<Array<ConductorM3 | null>> {
+    const baseUrl = M3_BASE_URL.trim().replace(/\/+$/, '');
+    if (!baseUrl) {
+        throw new M3UnavailableError('M3_BASE_URL no está configurado.');
+    }
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), M3_TIMEOUT_MS);
+
+    try {
+        return await Promise.all(
+            ids.map(async (id): Promise<ConductorM3 | null> => {
+                const url = `${baseUrl}/conductores/${encodeURIComponent(id)}`;
+                const respuesta = await fetch(url, {
+                    method: 'GET',
+                    headers: {
+                        Accept: 'application/json',
+                        [REQUEST_ID_HEADER]: requestIdActual,
+                    },
+                    signal: controller.signal,
+                });
+
+                // Si el conductor ya no existe en M3, se descarta sin tirar 503
+                if (respuesta.status === 404) {
+                    return null;
+                }
+
+                if (!respuesta.ok) {
+                    throw new M3UnavailableError(
+                        `M3 respondió HTTP ${respuesta.status} al consultar el conductor ${id}.`
+                    );
+                }
+
+                const datos: unknown = await respuesta.json();
+                if (!datos || typeof datos !== 'object' || Array.isArray(datos)) {
+                    throw new M3UnavailableError(
+                        `M3 devolvió una respuesta inválida para el conductor ${id}.`
+                    );
+                }
+
+                return datos as ConductorM3;
+            })
+        );
+    } catch (error) {
+        if (!controller.signal.aborted) {
+            controller.abort();
+        }
+        if (error instanceof M3UnavailableError) {
+            throw error;
+        }
+        const motivo = error instanceof Error ? error.message : 'Error desconocido al consultar M3';
+        throw new M3UnavailableError(`Fallo de comunicación o timeout con M3: ${motivo}`);
+    } finally {
+        clearTimeout(timeout);
+    }
+}
 
 // BUSCAR CONDUCTORES CERCANOS
 app.get('/api/v1/conductores/cercanos', async (req: Request, res: Response): Promise<any> => {
@@ -300,139 +419,162 @@ app.get('/api/v1/conductores/cercanos', async (req: Request, res: Response): Pro
         limite = limiteRecibido;
     }
 
-    const radioKm = RADIOS_BUSQUEDA_KM[0];
-
-
     const inicioBusqueda = performance.now();
     try {
-        const radiosBusqueda = [5, 6.5, 8, 9.5];
-        let radioKm = radiosBusqueda[radiosBusqueda.length - 1];
+        let radioAplicadoKm: number = RADIOS_BUSQUEDA_KM[RADIOS_BUSQUEDA_KM.length - 1];
 
         // Evita revisar dos veces al mismo conductor si se amplía el radio
         const idsRevisados = new Set<string>();
 
         const conductores: Array<{
-        conductor_id: string;
-        distancia_origen_km: number;
-        eta_retiro_minutos: number;
-        tipo_vehiculo: string;
-    }> = [];
+            conductor_id: string;
+            distancia_origen_km: number;
+            eta_retiro_minutos: number;
+            tipo_vehiculo: string;
+        }> = [];
 
-    // radios progresivos
-    for (const radioActual of radiosBusqueda) {
-    radioKm = radioActual;
+        // Radios progresivos: 5 -> 6.5 -> 8 -> 9.5 km
+        for (const radioActual of RADIOS_BUSQUEDA_KM) {
+            radioAplicadoKm = radioActual;
 
-    const resultados: any = await trazarRedis('GEOSEARCH', () =>
-      redisClient.geosearch(
-        'conductores_geo',
-        'FROMLONLAT',
-        origenLon,
-        origenLat,
-        'BYRADIUS',
-        radioKm,
-        'km',
-        'ASC',
-        'WITHDIST'
-      )
-    );
+            const resultados: any = await trazarRedis('GEOSEARCH', () =>
+                redisClient.geosearch(
+                    'conductores_geo',
+                    'FROMLONLAT',
+                    origenLon,
+                    origenLat,
+                    'BYRADIUS',
+                    radioActual,
+                    'km',
+                    'ASC',
+                    'WITHDIST'
+                )
+            );
 
-    if (!Array.isArray(resultados) || resultados.length === 0) {
-      continue;
-    }
+            if (!Array.isArray(resultados) || resultados.length === 0) {
+                continue;
+            }
 
-    // conductores que todavia no evaluamos en un radio menor
-    const candidatosNuevos: Array<{ conductorId: string; distancia: number }> = [];
-    for (const item of resultados) {
-      const conductorId = String(item[0]);
-      const distancia = parseFloat(String(item[1]));
+            // Conductores que todavía no evaluamos en un radio menor
+            const candidatosNuevos: Array<{ conductorId: string; distancia: number }> = [];
+            for (const item of resultados) {
+                const conductorId = String(item[0]);
+                const distancia = parseFloat(String(item[1]));
 
-      if (!idsRevisados.has(conductorId) && !Number.isNaN(distancia)) {
-        idsRevisados.add(conductorId);
-        candidatosNuevos.push({ conductorId, distancia });
-      }
-    }
+                if (!idsRevisados.has(conductorId) && !Number.isNaN(distancia)) {
+                    idsRevisados.add(conductorId);
+                    candidatosNuevos.push({ conductorId, distancia });
+                }
+            }
 
-    if (candidatosNuevos.length === 0) {
-      continue;
-    }
+            if (candidatosNuevos.length === 0) {
+                continue;
+            }
 
-    // cola de todas las consultas y mandamos en un solo viaje
-    const pipe = redisClient.pipeline();
+            // Pipeline de Redis: todas las consultas de estado en un solo viaje
+            const pipe = redisClient.pipeline();
+            for (const cand of candidatosNuevos) {
+                pipe.exists(`conductor:${cand.conductorId}:ubicacion`);
+                pipe.hgetall(`conductor:${cand.conductorId}:estado`);
+                pipe.exists(`conductor:${cand.conductorId}:reserva`);
+            }
 
-    for (const cand of candidatosNuevos) {
-      pipe.exists(`conductor:${cand.conductorId}:ubicacion`);
+            const resultadosPipe = await trazarRedis('PIPELINE', () => pipe.exec());
 
-      pipe.hgetall(`conductor:${cand.conductorId}:estado`);
+            const idsVencidos: string[] = [];
+            const prefiltradosRedis: Array<{ conductorId: string; distancia: number }> = [];
 
-      pipe.exists(`conductor:${cand.conductorId}:reserva`);
-    }
+            for (let i = 0; i < candidatosNuevos.length; i++) {
+                const cand = candidatosNuevos[i];
+                const base = i * 3;
 
-    const resultadosPipe = await trazarRedis('PIPELINE', () => pipe.exec());
+                const [errUbic, existeUbic] = resultadosPipe?.[base] ?? [null, 0];
+                const [errEstado, estadoHash] = resultadosPipe?.[base + 1] ?? [null, {}];
+                const [errReserva, existeReserva] = resultadosPipe?.[base + 2] ?? [null, 0];
 
-    const idsVencidos: string[] = [];
+                if (errUbic || errEstado || errReserva) {
+                    continue;
+                }
 
-    for (let i = 0; i < candidatosNuevos.length; i++) {
-      const cand = candidatosNuevos[i];
-      const base = i * 3;
+                const ubicacionVigente = Number(existeUbic) === 1;
+                if (!ubicacionVigente) {
+                    idsVencidos.push(cand.conductorId);
+                    continue;
+                }
 
-      const [errUbic, existeUbic] = resultadosPipe?.[base] ?? [null, 0];
-      const [errEstado, estadoHash] = resultadosPipe?.[base + 1] ?? [null, {}];
-      const [errReserva, existeReserva] = resultadosPipe?.[base + 2] ?? [null, 0];
+                const estado = (estadoHash ?? {}) as Record<string, string>;
+                const estaConectado = estado.connected === 'true';
+                const estaDisponible = estado.available === 'true';
+                const estaReservado = Number(existeReserva) === 1;
 
-      if (errUbic || errEstado || errReserva) {
-        continue;
-      }
+                if (estaConectado && estaDisponible && !estaReservado) {
+                    prefiltradosRedis.push(cand);
+                }
+            }
 
-      const ubicacionVigente = Number(existeUbic) === 1;
-  if (!ubicacionVigente) {
-    idsVencidos.push(cand.conductorId);
-    continue; // No es candidato válido; ya quedó anotado para borrarlo de conductores:geo
-  }
+            // Limpieza perezosa: si hubo conductores con TTL vencido, los sacamos de conductores_geo
+            if (idsVencidos.length > 0) {
+                await trazarRedis('ZREM', () =>
+                    redisClient.zrem('conductores_geo', ...idsVencidos)
+                );
+            }
 
-  const estado = (estadoHash ?? {}) as Record<string, string>;
-  const estaConectado = estado.connected === 'true';
-  const estaDisponible = estado.available === 'true';
-  const estaReservado = Number(existeReserva) === 1;
+            // Si nadie pasó el prefiltro de Redis en este radio, ampliamos sin molestar a M3
+            if (prefiltradosRedis.length === 0) {
+                continue;
+            }
 
-  if (estaConectado && estaDisponible && !estaReservado) {
-    const etaMinutos = Math.max(1, Math.round(cand.distancia * 3));
+            // Validar habilitación y vehículo activo en M3 en paralelo
+            const datosM3 = await consultarConductoresM3(
+                prefiltradosRedis.map(c => c.conductorId),
+                req.id
+            );
 
-    conductores.push({
-      conductor_id: cand.conductorId,
-      distancia_origen_km: cand.distancia,
-      eta_retiro_minutos: etaMinutos,
-      tipo_vehiculo: String(tipoVehiculo),
-    });
-  }
-}
+            for (let i = 0; i < prefiltradosRedis.length; i++) {
+                const cand = prefiltradosRedis[i];
+                const conductorM3 = datosM3[i];
 
-// Limpieza perezosa: si hubo conductores con TTL vencido, los sacamos de conductores:geo
-if (idsVencidos.length > 0) {
-  await trazarRedis('ZREM', () =>
-    redisClient.zrem("conductores_geo", ...idsVencidos)
-  );
-}
+                if (esConductorValidoEnM3(conductorM3, tipoVehiculo)) {
+                    conductores.push({
+                        conductor_id: cand.conductorId,
+                        distancia_origen_km: Number(cand.distancia.toFixed(2)),
+                        eta_retiro_minutos: Math.max(1, Math.round(cand.distancia * 3)),
+                        tipo_vehiculo: tipoVehiculo,
+                    });
+                }
+            }
 
-    // si se encuentran candidatos en este radio, cortamos el for
-    if (conductores.length > 0) {
-      break;
-    }
-  }
+            // Cortamos el bucle recién si quedó al menos un candidato válido tras validar con M3
+            if (conductores.length > 0) {
+                break;
+            }
+        }
+
+        conductores.sort((a, b) => a.distancia_origen_km - b.distancia_origen_km);
 
         res.setHeader('Cache-Control', 'no-store');
 
         return res.status(200).json({
             conductores: conductores.slice(0, limite),
-            radio_aplicado_km: radioKm,
+            radio_aplicado_km: radioAplicadoKm,
             generado_en: new Date().toISOString()
         });
     } catch (error) {
-    logError(req, error);
-    return sendProblem(req, res, {
-        status: 500,
-        title: 'Error interno',
-        detail: 'No se pudo buscar conductores cercanos.',
-    });
+        logError(req, error);
+        if (error instanceof M3UnavailableError) {
+            return sendProblem(req, res, {
+                status: 503,
+                type: '/errores/m3-no-disponible',
+                title: 'Dependencia no disponible',
+                detail: 'No se pudo validar la habilitación o el vehículo de los conductores con M3.',
+                code: 'M3_UNAVAILABLE',
+            });
+        }
+        return sendProblem(req, res, {
+            status: 500,
+            title: 'Error interno',
+            detail: 'No se pudo buscar conductores cercanos.',
+        });
     } finally {
         registrarBusquedaCercanos(inicioBusqueda);
     }
