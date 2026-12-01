@@ -6,6 +6,7 @@ import YAML from 'yamljs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { performance } from 'node:perf_hooks';
+import { createHash } from 'node:crypto';
 import {
     cerrarObservabilidad, observarHttp, registrarBusquedaCercanos, registrarReserva,
     registrarUbicacion, trazarRedis
@@ -95,42 +96,126 @@ app.put('/api/v1/conductores/:conductor_id/ubicacion', async (req: Request, res:
 
 
 // ACTUALIZAR ESTADO OPERATIVO
+// M3 informa si el conductor está conectado y disponible. El estado se guarda en el hash
+// conductor:{id}:estado (ya no en los sets conductores:disponibles:{tipo}). La habilitación
+// y el tipo de vehículo los consulta GET /conductores/cercanos a M3, no esta ruta.
+const CAMPOS_ESTADO_OPERATIVO = new Set(['event_id', 'connected', 'available', 'timestamp_evento']);
+const FORMATO_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+// ISO 8601 con zona horaria (Z o ±hh:mm), por ejemplo 2026-10-22T15:04:05Z
+const FORMATO_FECHA_HORA = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/;
+
+function esFechaHoraValida(valor: unknown): valor is string {
+    return typeof valor === 'string' && FORMATO_FECHA_HORA.test(valor) && Number.isFinite(Date.parse(valor));
+}
+
+function validarEstadoOperativo(body: any): string | null {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return 'El cuerpo debe ser un objeto JSON.';
+    const ajeno = Object.keys(body).find(campo => !CAMPOS_ESTADO_OPERATIVO.has(campo));
+    if (ajeno) return `El campo ${ajeno} no está permitido.`;
+    if (typeof body.connected !== 'boolean') return 'connected es obligatorio y debe ser true o false.';
+    if (typeof body.available !== 'boolean') return 'available es obligatorio y debe ser true o false.';
+    if (body.event_id !== undefined && (typeof body.event_id !== 'string' || !FORMATO_UUID.test(body.event_id))) {
+        return 'event_id debe ser un UUID.';
+    }
+    if (body.timestamp_evento !== undefined && !esFechaHoraValida(body.timestamp_evento)) {
+        return 'timestamp_evento debe ser una fecha y hora ISO 8601 con zona horaria.';
+    }
+    return null;
+}
+
 app.put('/api/v1/conductores/:conductor_id/estado-operativo', async (req: Request, res: Response): Promise<any> => {
     const conductor_id = String(req.params.conductor_id);
-    const body = req.body || {};
-    const event_id = String(body.event_id || '');
-    const connected = Boolean(body.connected);
-    const available = Boolean(body.available);
+    const body = req.body;
+
+    const invalido = validarEstadoOperativo(body);
+    if (invalido) {
+        return sendProblem(req, res, {
+            status: 400,
+            title: 'Solicitud inválida',
+            detail: invalido,
+        });
+    }
+
+    const event_id: string | undefined = body.event_id;
+    const connected: boolean = body.connected;
+    // Si connected es false, se guarda available=false aunque el body diga true (contrato)
+    const available: boolean = connected ? body.available : false;
+
+    const estadoKey = `conductor:${conductor_id}:estado`;
+    const eventoKey = event_id ? `conductor:${conductor_id}:evento:${event_id}` : null;
+    // Huella del contenido del evento: permite saber si un event_id repetido trae el mismo body
+    const huella = createHash('sha256')
+        .update(JSON.stringify([body.connected, body.available, body.timestamp_evento ?? null]))
+        .digest('hex');
 
     try {
-        const availableEfectivo = connected ? available : false;
-
-        // M4 no guarda el tipo de vehículo (es un dato de M3, que se validará al buscar cercanos).
-        // Mientras tanto se usa AUTO, el mismo valor que se aplicaba cuando el conductor no estaba en la base.
-        if (connected && availableEfectivo) {
-            await trazarRedis('SADD', () => redisClient.sadd('conductores:disponibles:AUTO', conductor_id));
-        } else {
-            // Se retira de los dos conjuntos porque no se sabe en cuál está
-            await trazarRedis('SREM', () => redisClient.srem('conductores:disponibles:AUTO', conductor_id));
-            await trazarRedis('SREM', () => redisClient.srem('conductores:disponibles:MOTO', conductor_id));
+        // Idempotencia: el mismo event_id con el mismo body devuelve la respuesta original sin reprocesar
+        if (eventoKey) {
+            const previo = await trazarRedis('GET', () => redisClient.get(eventoKey));
+            if (previo) {
+                const registrado = JSON.parse(previo);
+                if (registrado.huella !== huella) {
+                    return sendProblem(req, res, {
+                        status: 422,
+                        title: 'Solicitud no procesable',
+                        detail: 'El event_id ya se usó con un contenido distinto.',
+                        code: 'EVENT_ID_REUTILIZADO',
+                    });
+                }
+                return res.status(registrado.status).json(registrado.respuesta);
+            }
         }
 
         const recibido_en = new Date().toISOString();
-        return res.status(200).json({
+        // Si M3 no informa timestamp_evento, se usa la hora de recepción
+        const timestamp_evento = body.timestamp_evento ? new Date(body.timestamp_evento).toISOString() : recibido_en;
+
+        // Control de orden: un evento más viejo que el estado vigente no lo sobreescribe
+        const vigente = await trazarRedis('HGETALL', () => redisClient.hgetall(estadoKey));
+        const existe = Boolean(vigente && Object.keys(vigente).length > 0);
+        if (existe && vigente.timestamp_evento && Date.parse(timestamp_evento) < Date.parse(vigente.timestamp_evento)) {
+            return sendProblem(req, res, {
+                status: 409,
+                title: 'Evento fuera de orden',
+                detail: 'El evento es anterior al estado operativo vigente del conductor.',
+                code: 'EVENTO_FUERA_DE_ORDEN',
+            });
+        }
+
+        await trazarRedis('HSET', () => redisClient.hset(estadoKey, {
+            connected: String(connected),
+            available: String(available),
+            event_id: event_id ?? '',
+            timestamp_evento,
+            recibido_en,
+        }));
+
+        // 201 si es la primera proyección operativa del conductor; 200 si reemplaza una existente
+        const status = existe ? 200 : 201;
+        const respuesta = {
             conductor_id,
-            event_id,
+            ...(event_id && { event_id }),
             connected,
-            available: availableEfectivo,
-            recibido_en
-        });
+            available,
+            ...(body.timestamp_evento && { actualizado_en: timestamp_evento }),
+            recibido_en,
+        };
+
+        if (eventoKey) {
+            await trazarRedis('SET', () => redisClient.set(
+                eventoKey, JSON.stringify({ huella, status, respuesta }), 'EX', IDEMPOTENCIA_TTL_SEGUNDOS
+            ));
+        }
+
+        return res.status(status).json(respuesta);
     } catch (error) {
-    logError(req, error);
-    return sendProblem(req, res, {
-        status: 500,
-        title: 'Error interno',
-        detail: 'No se pudo actualizar el estado operativo.',
-    });
-}
+        logError(req, error);
+        return sendProblem(req, res, {
+            status: 500,
+            title: 'Error interno',
+            detail: 'No se pudo actualizar el estado operativo.',
+        });
+    }
 });
 
 
