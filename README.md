@@ -58,9 +58,10 @@ El Módulo 4 (Ubicación y Disponibilidad) es responsable de gestionar y determi
 
 
 **RNF-05 (Propiedad de Datos y Persistencia):**
-  * Base de datos: PostgreSQL hospedado en Supabase.
-  * Autonomía estricta de persistencia: queda prohibida la consulta o modificación directa sobre tablas pertenencias a otros módulos.
-  * *Para ver la guía de configuración de la base de datos, migraciones y convenciones, consultar la [Guía de Supabase en `/supabase`](./supabase/README.md)*.
+  * Almacenamiento: **solo Redis**. M4 maneja únicamente datos temporales (ubicaciones vigentes por 30 s, estado operativo actual, reservas temporales por 10 min y claves de idempotencia por 3 h), así que no necesita una base relacional ni conservar historial.
+  * Los datos permanentes (habilitación y tipo de vehículo) pertenecen a M3 y se le consultan a M3; M4 no los duplica.
+  * Autonomía estricta de persistencia: queda prohibida la consulta o modificación directa sobre datos pertenecientes a otros módulos.
+  * *Claves, tiempos de vida y reglas de Redis: ver [`deploy/redis/README.md`](./deploy/redis/README.md)*.
 
 **Seguridad (autenticación JWT):**
   * Todas las rutas `/api/v1` exigen `Authorization: Bearer <JWT>` emitido por M1 (`src/middleware/autenticacion.ts`). `/health/live`, `/health/ready` y `/docs` no exigen token.

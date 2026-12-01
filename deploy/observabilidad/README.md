@@ -4,7 +4,7 @@ El dashboard **M4 G14**, en la carpeta **M4**, reproduce los ocho paneles de G03
 
 ## Arranque
 
-Con la imagen de G14 que incluye la instrumentación, completá `deploy/.env` a partir de `deploy/ambiente.env.example`. En una instancia existente conservá `IMAGE_TAG`, `DB_PASSWORD` y `API_PORT`, y agregá una clave larga para `GRAFANA_PASSWORD`. El script de despliegue habilita el stack cuando `OBSERVABILITY_ENABLED=true`.
+Con la imagen de G14 que incluye la instrumentación, completá `deploy/.env` a partir de `deploy/ambiente.env.example`. En una instancia existente conservá `IMAGE_TAG` y `API_PORT`, y agregá una clave larga para `GRAFANA_PASSWORD`. El script de despliegue habilita el stack cuando `OBSERVABILITY_ENABLED=true`.
 
 Desde la raíz del repositorio:
 
@@ -54,5 +54,5 @@ Desde Grafana Explore, podés buscar logs con `{service="m4-g14"}` y filtrar por
 
 ## Qué se registra
 
-- **Trazas:** un span por pedido HTTP. Dentro de él, un span por cada comando de Redis (`db.system=redis`) y por la consulta a PostgreSQL de estado operativo (`SELECT m4.conductor`, con `db.statement` parametrizado y sin valores).
+- **Trazas:** un span por pedido HTTP. Dentro de él, un span por cada comando de Redis (`db.system=redis`).
 - **Logs:** con `LOG_DIR` definido, la API escribe en `app.log`, en JSON, una línea por pedido y además todo lo que la app emite por `console.*`, por ejemplo los errores de cada endpoint. Cada línea lleva el ID de la solicitud y el de la traza del pedido en curso. La consola se mantiene para `docker logs`.

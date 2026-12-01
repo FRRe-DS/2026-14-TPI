@@ -1,7 +1,6 @@
 import express from 'express';
-import type { Request, Response } from 'express';
+import type { Request, Response, NextFunction } from 'express';
 import { Redis } from 'ioredis';
-import { Pool } from 'pg';
 import swaggerUi from 'swagger-ui-express';
 import YAML from 'yamljs';
 import path from 'path';
@@ -10,11 +9,12 @@ import { performance } from 'node:perf_hooks';
 import { createHash } from 'node:crypto';
 import {
     cerrarObservabilidad, observarHttp, registrarBusquedaCercanos, registrarReserva,
-    registrarUbicacion, trazarDb, trazarRedis
+    registrarUbicacion, trazarRedis
 } from './observabilidad.js';
 import { requestId } from './middleware/requestId.js';
 import { autenticacion, autenticacionActiva } from './middleware/autenticacion.js';
 import { sendProblem, logError, notFoundHandler, errorHandler } from './errors/problem.js';
+import crypto from 'node:crypto';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -29,7 +29,6 @@ app.use(express.static(path.join(__dirname, '../front')));
 app.use('/api/v1', autenticacion);
 
 const PORT = Number(process.env.PORT) || 3000;
-const DATABASE_URL = process.env.DATABASE_URL || "postgresql://postgres:postgres@localhost:5433/postgres";
 const REDIS_URL = process.env.REDIS_URL || "redis://localhost:6379";
 
 const UBICACION_TTL_SEGUNDOS =
@@ -45,8 +44,7 @@ const IDEMPOTENCIA_TTL_SEGUNDOS =
 const RADIOS_BUSQUEDA_KM = [5, 6.5, 8, 9.5] as const;
 
 
-// Conexiones a PostgreSQL (persistente) y Redis (efímero/geoespacial)
-const pool = new Pool({ connectionString: DATABASE_URL });
+// M4 guarda solo estado temporal (ubicaciones, estado operativo, reservas): todo vive en Redis
 const redisClient = new Redis(REDIS_URL);
 
 // Cargar el archivo OpenAPI
@@ -520,6 +518,7 @@ app.post('/api/v1/conductores/:conductor_id/reserva', async (req: Request, res: 
 
 // ESTIMACIÓN DE RUTAS
 app.get('/api/v1/rutas/estimacion', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
     return res.status(200).json({
         distancia_estimada_km: 6.8,
         eta_minutos: 18,

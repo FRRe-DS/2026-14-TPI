@@ -58,17 +58,15 @@ vi.mock('node:fs/promises', async importOriginal => {
     return { ...real, appendFile: vi.fn(real.appendFile) };
 });
 
-const { redisMock, poolMock } = vi.hoisted(() => ({
+const { redisMock } = vi.hoisted(() => ({
     redisMock: {
         hset: vi.fn(), hgetall: vi.fn(), geoadd: vi.fn(), set: vi.fn(), get: vi.fn(), del: vi.fn(),
         sadd: vi.fn(), srem: vi.fn(), geosearch: vi.fn(), exists: vi.fn(), sismember: vi.fn(),
         smembers: vi.fn(), ping: vi.fn()
-    },
-    poolMock: { query: vi.fn() }
+    }
 }));
 
 vi.mock('ioredis', () => ({ Redis: vi.fn(function () { return redisMock; }) }));
-vi.mock('pg', () => ({ Pool: vi.fn(function () { return poolMock; }) }));
 
 import { appendFile } from 'node:fs/promises';
 import { app } from '../src/index.js';

@@ -4,16 +4,10 @@ import express from 'express';
 import { requestId } from '../src/middleware/requestId.js';
 import { notFoundHandler, errorHandler } from '../src/errors/problem.js';
 
-// Mocks de Redis y PostgreSQL para poder importar la app sin conexiones reales
+// Mock de Redis para poder importar la app sin conexiones reales
 vi.mock('ioredis', () => ({
     Redis: vi.fn(function () {
         return {};
-    })
-}));
-
-vi.mock('pg', () => ({
-    Pool: vi.fn(function () {
-        return { query: vi.fn() };
     })
 }));
 

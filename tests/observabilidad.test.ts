@@ -41,14 +41,8 @@ vi.mock('ioredis', () => ({
     })
 }));
 
-vi.mock('pg', () => ({
-    Pool: vi.fn(function () {
-        return { query: vi.fn() };
-    })
-}));
-
 import { app } from '../src/index.js';
-import { cerrarObservabilidad, trazarDb, trazarRedis } from '../src/observabilidad.js';
+import { cerrarObservabilidad, trazarRedis } from '../src/observabilidad.js';
 
 const archivoLog = join(directorioLogs, 'app.log');
 
@@ -219,8 +213,7 @@ describe('Observabilidad', () => {
         expect(final).toMatchObject({ level: 'ERROR', http_route: '/api/v1/conductores', http_status_code: 500 });
     });
 
-    it('los envoltorios de Redis y de la base devuelven el resultado sin el SDK activo', async () => {
+    it('el envoltorio de Redis devuelve el resultado sin el SDK activo', async () => {
         await expect(trazarRedis('GET', async () => 'valor')).resolves.toBe('valor');
-        await expect(trazarDb('SELECT', 'm4.conductor', 'SELECT 1', async () => ({ rows: [] }))).resolves.toEqual({ rows: [] });
     });
 });

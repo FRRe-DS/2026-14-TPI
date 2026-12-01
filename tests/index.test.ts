@@ -24,20 +24,6 @@ vi.mock('ioredis', () => ({
 }));
 //-----
 
-//Mock de la base de datos
-const { poolMock } = vi.hoisted(() => ({
-    poolMock: {
-        query: vi.fn()
-    }
-}));
-
-vi.mock('pg', () => ({
-    Pool: vi.fn(function () {
-        return poolMock;
-    })
-}));
-//-----
- 
 import { app } from '../src/index.js';
 
 beforeEach(() => {
