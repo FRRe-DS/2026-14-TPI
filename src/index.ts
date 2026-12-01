@@ -59,41 +59,114 @@ app.put('/api/v1/conductores/:conductor_id/ubicacion', async (req: Request, res:
     const rawTs = body.timestamp_ubicacion;
     const timestamp_ubicacion = typeof rawTs === 'string' ? rawTs : (Array.isArray(rawTs) ? String(rawTs[0]) : undefined);
 
+    // Validar coordenadas
+    if (
+        typeof body.latitud !== 'number' || !Number.isFinite(latitud) ||
+        latitud < -90 || latitud > 90
+    ) {
+        return sendProblem(req, res, {
+            status: 400,
+            title: 'Solicitud inválida',
+            detail: 'latitud es obligatoria y debe ser un número entre -90 y 90.'
+        });
+    }
+
+    if (
+        typeof body.longitud !== 'number' || !Number.isFinite(longitud) ||
+        longitud < -180 || longitud > 180
+    ) {
+        return sendProblem(req, res, {
+            status: 400,
+            title: 'Solicitud inválida',
+            detail: 'longitud es obligatoria y debe ser un número entre -180 y 180.'
+        });
+    }
+
+    // Validar timestamp_ubicacion (obligatorio, ISO 8601)
+    if (
+        typeof timestamp_ubicacion !== 'string' ||
+        !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(timestamp_ubicacion) ||
+        Number.isNaN(Date.parse(timestamp_ubicacion))
+    ) {
+        return sendProblem(req, res, {
+            status: 400,
+            title: 'Solicitud inválida',
+            detail: 'timestamp_ubicacion es obligatorio y debe tener formato ISO 8601.'
+        });
+    }
+
     try {
         const ubicacionKey = `conductor:${conductor_id}:ubicacion`;
-        const activoKey = `conductor:${conductor_id}:activo`;
 
-        // Guardar hash de ubicación, agregar a índice geoespacial y marcar activo con TTL
-        await trazarRedis('HSET', () => redisClient.hset(ubicacionKey, {
-            latitud: String(latitud),
-            longitud: String(longitud),
-            timestamp_ubicacion: timestamp_ubicacion || new Date().toISOString()
-        }));
+        // Leer la ubicación anterior antes de guardar
+        const previa = await trazarRedis('HGETALL', () => redisClient.hgetall(ubicacionKey));
+        const existia = Boolean(previa && Object.keys(previa).length > 0);
 
-        await trazarRedis('GEOADD', () => redisClient.geoadd('conductores_geo', longitud, latitud, conductor_id));
-        await trazarRedis('SET', () => redisClient.set(activoKey, '1', 'EX', UBICACION_TTL_SEGUNDOS));
-        registrarUbicacion();
+        if (existia && previa.timestamp_ubicacion) {
+            const nuevoTs = Date.parse(timestamp_ubicacion);
+            const viejoTs = Date.parse(previa.timestamp_ubicacion);
+
+            // Paquete atrasado: no sobreescribir
+            if (nuevoTs < viejoTs) {
+                return sendProblem(req, res, {
+                    status: 409,
+                    title: 'Conflicto de ubicación',
+                    detail: 'La ubicación recibida es más antigua que la vigente.',
+                    code: 'UBICACION_ATRASADA'
+                });
+            }
+
+            // Mismo timestamp con coordenadas distintas
+            if (
+                nuevoTs === viejoTs &&
+                (Number(previa.latitud) !== latitud || Number(previa.longitud) !== longitud)
+            ) {
+                return sendProblem(req, res, {
+                    status: 409,
+                    title: 'Conflicto de ubicación',
+                    detail: 'Ya existe una ubicación con el mismo timestamp y coordenadas distintas.',
+                    code: 'UBICACION_CONFLICTO'
+                });
+            }
+        }
 
         const recibida_en = new Date().toISOString();
         const expira_en = new Date(Date.now() + UBICACION_TTL_SEGUNDOS * 1000).toISOString();
 
-        return res.status(200).json({
+        // Guardado atómico: hash de ubicación + TTL + índice geoespacial
+        const resultadoTx = await trazarRedis('MULTI', () => redisClient
+            .multi()
+            .hset(ubicacionKey, {
+                latitud: String(latitud),
+                longitud: String(longitud),
+                timestamp_ubicacion,
+                recibida_en
+            })
+            .expire(ubicacionKey, UBICACION_TTL_SEGUNDOS)
+            .geoadd('conductores_geo', longitud, latitud, conductor_id)
+            .exec());
+
+        if (!resultadoTx || resultadoTx.some(([err]) => err)) {
+            throw new Error('Falló la transacción de ubicación en Redis');
+        }
+        registrarUbicacion();
+
+        return res.status(existia ? 200 : 201).json({
             conductor_id,
-            timestamp_ubicacion: timestamp_ubicacion || recibida_en,
+            timestamp_ubicacion,
             recibida_en,
             vigente: true,
             expira_en
         });
     } catch (error) {
-    logError(req, error);
-    return sendProblem(req, res, {
-        status: 500,
-        title: 'Error interno',
-        detail: 'No se pudo actualizar la ubicación.',
+        logError(req, error);
+        return sendProblem(req, res, {
+            status: 500,
+            title: 'Error interno',
+            detail: 'No se pudo actualizar la ubicación.',
         });
     }
 });
-
 
 // ACTUALIZAR ESTADO OPERATIVO
 // M3 informa si el conductor está conectado y disponible. El estado se guarda en el hash
