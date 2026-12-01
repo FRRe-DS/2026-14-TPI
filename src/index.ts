@@ -587,6 +587,7 @@ const LUA_RESERVA_IDEMPOTENTE = `
 -- KEYS[2] = conductor:{conductor_id}:reserva
 -- KEYS[3] = conductores:disponibles:AUTO
 -- KEYS[4] = conductores:disponibles:MOTO
+-- KEYS[5] = reserva_cerrada:{conductor_id}:{solicitud_id}
 -- ARGV[1] = estado_temporal ("RESERVADO" o "LIBERADO")
 -- ARGV[2] = conductor_id
 -- ARGV[3] = solicitud_id
@@ -609,6 +610,11 @@ end
 
 -- 2. Lógica atómica de RESERVADO (conservando estructura actual sin tocar tareas de otro compañero)
 if ARGV[1] == "RESERVADO" then
+    -- Una reserva ya liberada (cerrada) no se vuelve a abrir con la misma solicitud
+    if redis.call("EXISTS", KEYS[5]) == 1 then
+        return {"409", "SOLICITUD_YA_CERRADA", ""}
+    end
+
     local current_holder = redis.call("GET", KEYS[2])
     if current_holder then
         if current_holder ~= ARGV[3] then
@@ -628,7 +634,16 @@ if ARGV[1] == "LIBERADO" then
     if current_holder and current_holder ~= ARGV[3] then
         return {"409", "SOLICITUD_NO_COINCIDE", ""}
     end
-    redis.call("DEL", KEYS[2])
+
+    if current_holder then
+        -- Libera la reserva activa y marca la combinación conductor + solicitud como cerrada
+        redis.call("DEL", KEYS[2])
+        redis.call("SET", KEYS[5], "1", "EX", tonumber(ARGV[8]))
+    elseif redis.call("EXISTS", KEYS[5]) == 0 then
+        -- Sin reserva activa ni cerrada: nunca existió una reserva para esta combinación
+        return {"404", "RESERVA_NO_ENCONTRADA", ""}
+    end
+    -- Si ya estaba cerrada, liberar de nuevo no tiene efecto y responde 200 (LIBERADO)
 end
 
 -- 4. Construir y guardar la respuesta de idempotencia con TTL de 3 horas
@@ -707,11 +722,12 @@ app.post('/api/v1/conductores/:conductor_id/reserva', async (req: Request, res: 
         // 4. Ejecución atómica en Redis mediante Script Lua
         const result = (await redisClient.eval(
             LUA_RESERVA_IDEMPOTENTE,
-            4,
+            5,
             `idempotencia:${idempotencyKey}`,
             `conductor:${conductor_id}:reserva`,
             'conductores:disponibles:AUTO',
             'conductores:disponibles:MOTO',
+            `reserva_cerrada:${conductor_id}:${solicitud_id}`,
             estado_temporal,
             conductor_id,
             solicitud_id,
@@ -745,6 +761,27 @@ app.post('/api/v1/conductores/:conductor_id/reserva', async (req: Request, res: 
                 title: 'Conductor no disponible para reserva',
                 detail: 'El conductor ya está reservado por otra solicitud.',
                 code: 'CONDUCTOR_RESERVADO'
+            });
+        }
+
+        if (code === 'SOLICITUD_YA_CERRADA') {
+            return sendProblem(req, res, {
+                status: 409,
+                type: '/errores/solicitud-ya-cerrada',
+                title: 'Solicitud ya cerrada',
+                detail: 'La reserva de esta solicitud ya fue liberada y no se puede volver a abrir.',
+                code: 'SOLICITUD_YA_CERRADA'
+            });
+        }
+
+        // Liberar sin reserva activa ni cerrada para esta combinación -> 404
+        if (code === 'RESERVA_NO_ENCONTRADA') {
+            return sendProblem(req, res, {
+                status: 404,
+                type: '/errores/reserva-no-encontrada',
+                title: 'Reserva no encontrada',
+                detail: 'No existe una reserva para este conductor y esta solicitud.',
+                code: 'RESERVA_NO_ENCONTRADA'
             });
         }
 
