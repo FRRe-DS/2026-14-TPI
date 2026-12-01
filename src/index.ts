@@ -63,6 +63,17 @@ function esFechaHoraValida(valor: unknown): valor is string {
     return typeof valor === 'string' && FORMATO_FECHA_HORA.test(valor) && Number.isFinite(Date.parse(valor));
 }
 
+function validarCoordenadaQuery(valor: unknown, nombre: string, min: number, max: number): string | null {
+    if (typeof valor !== 'string' || valor.trim() === '') {
+        return `El parámetro ${nombre} es obligatorio.`;
+    }
+    const numero = Number(valor);
+    if (!Number.isFinite(numero) || numero < min || numero > max) {
+        return `${nombre} debe ser un número entre ${min} y ${max}.`;
+    }
+    return null;
+}
+
 // ACTUALIZAR UBICACIÓN VIGENTE
 const CAMPOS_UBICACION = new Set(['latitud', 'longitud', 'timestamp_ubicacion']);
 
@@ -121,7 +132,7 @@ app.put('/api/v1/conductores/:conductor_id/ubicacion', async (req: Request, res:
 
     const latitud = body.latitud;
     const longitud = body.longitud;
-    const timestamp_ubicacion = body.timestamp_ubicacion;
+    const timestamp_ubicacion = new Date(body.timestamp_ubicacion).toISOString();
 
     try {
         const ubicacionKey = `conductor:${conductor_id}:ubicacion`;
@@ -206,8 +217,8 @@ app.put('/api/v1/conductores/:conductor_id/ubicacion', async (req: Request, res:
 
 const CAMPOS_ESTADO_OPERATIVO = new Set(['event_id', 'connected', 'available', 'timestamp_evento']);
 
-function validarEstadoOperativo(body: any): string | null {
-    if (!body || typeof body !== 'object' || Array.isArray(body)) return 'El cuerpo debe ser un objeto JSON.';
+function validarEstadoOperativo(body: unknown): string | null {
+    if (!esObjetoJson(body)) return 'El cuerpo debe ser un objeto JSON.';
     const ajeno = Object.keys(body).find(campo => !CAMPOS_ESTADO_OPERATIVO.has(campo));
     if (ajeno) return `El campo ${ajeno} no está permitido.`;
     if (typeof body.connected !== 'boolean') return 'connected es obligatorio y debe ser true o false.';
@@ -440,28 +451,19 @@ async function consultarConductoresM3(
 
 // BUSCAR CONDUCTORES CERCANOS
 app.get('/api/v1/conductores/cercanos', async (req: Request, res: Response): Promise<any> => {
-    const qLat = req.query.origen_latitud;
-    const qLon = req.query.origen_longitud;
+const errorCoord =
+        validarCoordenadaQuery(req.query.origen_latitud, 'origen_latitud', -90, 90) ??
+        validarCoordenadaQuery(req.query.origen_longitud, 'origen_longitud', -180, 180);
+
+    if (errorCoord) {
+        return sendProblem(req, res, {
+            status: 400,
+            title: 'Solicitud inválida',
+            detail: errorCoord
+        });
+    }
+
     const qTipo = req.query.tipo_vehiculo;
-    const qLimite = req.query.limite;
-
-    // Los tres parámetros son obligatorios y deben llegar como valores simples.
-    if (typeof qLat !== 'string' || qLat.trim() === '') {
-        return sendProblem(req, res, {
-            status: 400,
-            title: 'Solicitud inválida',
-            detail: 'El parámetro origen_latitud es obligatorio.'
-        });
-    }
-
-    if (typeof qLon !== 'string' || qLon.trim() === '') {
-        return sendProblem(req, res, {
-            status: 400,
-            title: 'Solicitud inválida',
-            detail: 'El parámetro origen_longitud es obligatorio.'
-        });
-    }
-
     if (typeof qTipo !== 'string' || qTipo.trim() === '') {
         return sendProblem(req, res, {
             status: 400,
@@ -470,23 +472,9 @@ app.get('/api/v1/conductores/cercanos', async (req: Request, res: Response): Pro
         });
     }
 
-    const origenLat = Number(qLat);
-    if (!Number.isFinite(origenLat) || origenLat < -90 || origenLat > 90) {
-        return sendProblem(req, res, {
-            status: 400,
-            title: 'Solicitud inválida',
-            detail: 'origen_latitud debe ser un número entre -90 y 90.'
-        });
-    }
-
-    const origenLon = Number(qLon);
-    if (!Number.isFinite(origenLon) || origenLon < -180 || origenLon > 180) {
-        return sendProblem(req, res, {
-            status: 400,
-            title: 'Solicitud inválida',
-            detail: 'origen_longitud debe ser un número entre -180 y 180.'
-        });
-    }
+    const origenLat = Number(req.query.origen_latitud);
+    const origenLon = Number(req.query.origen_longitud);
+    const qLimite = req.query.limite;
 
     const tipoVehiculo = qTipo.trim().toUpperCase();
     if (tipoVehiculo !== 'AUTO' && tipoVehiculo !== 'MOTO') {
@@ -943,7 +931,7 @@ app.post('/api/v1/conductores/:conductor_id/reserva', async (req: Request, res: 
                 status: 409,
                 type: '/errores/solicitud-ya-cerrada',
                 title: 'Solicitud ya cerrada',
-                detail: 'La reserva de esta solicitud ya fue liberada y no se puede volver a abrir.',
+                detail: 'La reserva de esta solicitud ya fue liberada o venció y no se puede volver a abrir.',
                 code: 'SOLICITUD_YA_CERRADA'
             });
         }
@@ -996,17 +984,6 @@ app.post('/api/v1/conductores/:conductor_id/reserva', async (req: Request, res: 
 
 
 // ESTIMACIÓN DE RUTAS
-function validarCoordenadaQuery(valor: unknown, nombre: string, min: number, max: number): string | null {
-    if (typeof valor !== 'string' || valor.trim() === '') {
-        return `El parámetro ${nombre} es obligatorio.`;
-    }
-    const numero = Number(valor);
-    if (!Number.isFinite(numero) || numero < min || numero > max) {
-        return `${nombre} debe ser un número entre ${min} y ${max}.`;
-    }
-    return null;
-}
-
 app.get('/api/v1/rutas/estimacion', (req: Request, res: Response) => {
     const errorCoord =
         validarCoordenadaQuery(req.query.origen_latitud, 'origen_latitud', -90, 90) ??
@@ -1135,13 +1112,13 @@ app.get('/health/ready', async (req: Request, res: Response): Promise<any> => {
         await redisClient.ping();
         return res.status(200).json({ status: 'READY' });
     } catch (e) {
-    logError(req, e);
-    return sendProblem(req, res, {
-        status: 503,
-        title: 'Servicio no disponible',
-        detail: 'La instancia no está lista para atender solicitudes.',
-    });
-}
+        logError(req, e);
+        return sendProblem(req, res, {
+            status: 503,
+            title: 'Servicio no disponible',
+            detail: 'La instancia no está lista para atender solicitudes.',
+        });
+    }
 });
 
 //ENDPOINT HTML
