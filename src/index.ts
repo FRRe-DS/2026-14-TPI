@@ -43,25 +43,54 @@ const IDEMPOTENCIA_TTL_SEGUNDOS =
 const RADIOS_BUSQUEDA_KM = [5, 6.5, 8, 9.5] as const;
 
 
-// M4 guarda solo estado temporal (ubicaciones, estado operativo, reservas): todo vive en Redis
+// M4 guarda solo estado temporal (ubicaciones, estado operativo, reservas): todo esta en Redis
 const redisClient = new Redis(REDIS_URL);
 
 // Cargar el archivo OpenAPI
 const swaggerDocument = YAML.load(path.join(__dirname, '../contracts/openapi.yml'));
 
+// Helpers compartidos de validación (por el contrato M4)
+const FORMATO_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// ISO 8601 / RFC 3339 con segundos y zona horaria (Z o ±hh:mm)
+const FORMATO_FECHA_HORA = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/;
+
+function esObjetoJson(valor: unknown): valor is Record<string, unknown> {
+    return Boolean(valor) && typeof valor === 'object' && !Array.isArray(valor);
+}
+
+function esFechaHoraValida(valor: unknown): valor is string {
+    return typeof valor === 'string' && FORMATO_FECHA_HORA.test(valor) && Number.isFinite(Date.parse(valor));
+}
+
 // ACTUALIZAR UBICACIÓN VIGENTE
+const CAMPOS_UBICACION = new Set(['latitud', 'longitud', 'timestamp_ubicacion']);
+
 app.put('/api/v1/conductores/:conductor_id/ubicacion', async (req: Request, res: Response): Promise<any> => {
     const conductor_id = String(req.params.conductor_id);
-    const body = req.body || {};
-    const latitud = Number(body.latitud);
-    const longitud = Number(body.longitud);
-    const rawTs = body.timestamp_ubicacion;
-    const timestamp_ubicacion = typeof rawTs === 'string' ? rawTs : (Array.isArray(rawTs) ? String(rawTs[0]) : undefined);
+    const body = req.body;
+
+    if (!esObjetoJson(body)) {
+        return sendProblem(req, res, {
+            status: 400,
+            title: 'Solicitud inválida',
+            detail: 'El cuerpo debe ser un objeto JSON.'
+        });
+    }
+
+    const campoAjeno = Object.keys(body).find(campo => !CAMPOS_UBICACION.has(campo));
+    if (campoAjeno) {
+        return sendProblem(req, res, {
+            status: 400,
+            title: 'Solicitud inválida',
+            detail: `El campo ${campoAjeno} no está permitido.`
+        });
+    }
 
     // Validar coordenadas
     if (
-        typeof body.latitud !== 'number' || !Number.isFinite(latitud) ||
-        latitud < -90 || latitud > 90
+        typeof body.latitud !== 'number' || !Number.isFinite(body.latitud) ||
+        body.latitud < -90 || body.latitud > 90
     ) {
         return sendProblem(req, res, {
             status: 400,
@@ -71,8 +100,8 @@ app.put('/api/v1/conductores/:conductor_id/ubicacion', async (req: Request, res:
     }
 
     if (
-        typeof body.longitud !== 'number' || !Number.isFinite(longitud) ||
-        longitud < -180 || longitud > 180
+        typeof body.longitud !== 'number' || !Number.isFinite(body.longitud) ||
+        body.longitud < -180 || body.longitud > 180
     ) {
         return sendProblem(req, res, {
             status: 400,
@@ -81,18 +110,18 @@ app.put('/api/v1/conductores/:conductor_id/ubicacion', async (req: Request, res:
         });
     }
 
-    // Validar timestamp_ubicacion (obligatorio, ISO 8601)
-    if (
-        typeof timestamp_ubicacion !== 'string' ||
-        !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(timestamp_ubicacion) ||
-        Number.isNaN(Date.parse(timestamp_ubicacion))
-    ) {
+    // Validar timestamp_ubicacion (obligatorio, ISO 8601 con zona horaria)
+    if (!esFechaHoraValida(body.timestamp_ubicacion)) {
         return sendProblem(req, res, {
             status: 400,
             title: 'Solicitud inválida',
-            detail: 'timestamp_ubicacion es obligatorio y debe tener formato ISO 8601.'
+            detail: 'timestamp_ubicacion es obligatorio y debe tener formato ISO 8601 con zona horaria.'
         });
     }
+
+    const latitud = body.latitud;
+    const longitud = body.longitud;
+    const timestamp_ubicacion = body.timestamp_ubicacion;
 
     try {
         const ubicacionKey = `conductor:${conductor_id}:ubicacion`;
@@ -109,6 +138,7 @@ app.put('/api/v1/conductores/:conductor_id/ubicacion', async (req: Request, res:
             if (nuevoTs < viejoTs) {
                 return sendProblem(req, res, {
                     status: 409,
+                    type: '/errores/ubicacion-atrasada',
                     title: 'Conflicto de ubicación',
                     detail: 'La ubicación recibida es más antigua que la vigente.',
                     code: 'UBICACION_ATRASADA'
@@ -122,6 +152,7 @@ app.put('/api/v1/conductores/:conductor_id/ubicacion', async (req: Request, res:
             ) {
                 return sendProblem(req, res, {
                     status: 409,
+                    type: '/errores/ubicacion-conflicto',
                     title: 'Conflicto de ubicación',
                     detail: 'Ya existe una ubicación con el mismo timestamp y coordenadas distintas.',
                     code: 'UBICACION_CONFLICTO'
@@ -167,18 +198,13 @@ app.put('/api/v1/conductores/:conductor_id/ubicacion', async (req: Request, res:
     }
 });
 
+
 // ACTUALIZAR ESTADO OPERATIVO
 // M3 informa si el conductor está conectado y disponible. El estado se guarda en el hash
 // conductor:{id}:estado (ya no en los sets conductores:disponibles:{tipo}). La habilitación
 // y el tipo de vehículo los consulta GET /conductores/cercanos a M3, no esta ruta.
-const CAMPOS_ESTADO_OPERATIVO = new Set(['event_id', 'connected', 'available', 'timestamp_evento']);
-const FORMATO_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-// ISO 8601 con zona horaria (Z o ±hh:mm), por ejemplo 2026-10-22T15:04:05Z
-const FORMATO_FECHA_HORA = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/;
 
-function esFechaHoraValida(valor: unknown): valor is string {
-    return typeof valor === 'string' && FORMATO_FECHA_HORA.test(valor) && Number.isFinite(Date.parse(valor));
-}
+const CAMPOS_ESTADO_OPERATIVO = new Set(['event_id', 'connected', 'available', 'timestamp_evento']);
 
 function validarEstadoOperativo(body: any): string | null {
     if (!body || typeof body !== 'object' || Array.isArray(body)) return 'El cuerpo debe ser un objeto JSON.';
@@ -229,6 +255,7 @@ app.put('/api/v1/conductores/:conductor_id/estado-operativo', async (req: Reques
                 if (registrado.huella !== huella) {
                     return sendProblem(req, res, {
                         status: 422,
+                        type: '/errores/event-id-reutilizado',
                         title: 'Solicitud no procesable',
                         detail: 'El event_id ya se usó con un contenido distinto.',
                         code: 'EVENT_ID_REUTILIZADO',
@@ -248,6 +275,7 @@ app.put('/api/v1/conductores/:conductor_id/estado-operativo', async (req: Reques
         if (existe && vigente.timestamp_evento && Date.parse(timestamp_evento) < Date.parse(vigente.timestamp_evento)) {
             return sendProblem(req, res, {
                 status: 409,
+                type: '/errores/evento-fuera-de-orden',
                 title: 'Evento fuera de orden',
                 detail: 'El evento es anterior al estado operativo vigente del conductor.',
                 code: 'EVENTO_FUERA_DE_ORDEN',
@@ -654,10 +682,13 @@ app.get('/api/v1/conductores/cercanos', async (req: Request, res: Response): Pro
 
 
 // RESERVA TEMPORAL O LIBERACIÓN
+const CAMPOS_RESERVA = new Set(['estado_temporal', 'solicitud_id']);
+
 const LUA_RESERVA_IDEMPOTENTE = `
 -- KEYS[1] = idempotencia:{idempotency_key}
 -- KEYS[2] = conductor:{conductor_id}:reserva (Hash)
 -- KEYS[3] = reserva_cerrada:{conductor_id}:{solicitud_id}
+-- KEYS[4] = reserva_ciclo:{conductor_id}:{solicitud_id} (marca que el ciclo existio, cubre vencimiento sin liberacion)
 -- ARGV[1] = estado_temporal ("RESERVADO" o "LIBERADO")
 -- ARGV[2] = conductor_id
 -- ARGV[3] = solicitud_id
@@ -686,11 +717,7 @@ if ARGV[1] == "RESERVADO" then
     end
 
     local current_holder = redis.call("HGET", KEYS[2], "solicitud_id")
-    if current_holder then
-        if current_holder ~= ARGV[3] then
-            return {"409", "CONDUCTOR_RESERVADO", ""}
-        end
-
+    if current_holder == ARGV[3] then
         -- Misma solicitud_id con otra Idempotency-Key mientras sigue activa:
         -- 200 con la reserva original, sin extender el TTL
         local orig_actualizado = redis.call("HGET", KEYS[2], "actualizado_en") or ARGV[5]
@@ -714,7 +741,17 @@ if ARGV[1] == "RESERVADO" then
         return {"200", "ALREADY_RESERVED", response_json}
     end
 
-    -- Crear nueva reserva temporal como Hash con TTL fijo de 10 minutos
+    -- Si la solicitud ya tuvo un ciclo y hoy no es la titular activa, significa que venció: no se reabre
+    if redis.call("EXISTS", KEYS[4]) == 1 then
+        return {"409", "SOLICITUD_YA_CERRADA", ""}
+    end
+
+    -- Si otro viaje mantiene al conductor reservado -> 409
+    if current_holder then
+        return {"409", "CONDUCTOR_RESERVADO", ""}
+    end
+
+    -- Crear nueva reserva temporal como Hash con TTL fijo de 10 minutos y registrar el ciclo (3 horas)
     redis.call("HSET", KEYS[2],
         "solicitud_id", ARGV[3],
         "estado_temporal", "RESERVADO",
@@ -722,6 +759,7 @@ if ARGV[1] == "RESERVADO" then
         "expira_en", ARGV[6]
     )
     redis.call("EXPIRE", KEYS[2], tonumber(ARGV[7]))
+    redis.call("SET", KEYS[4], "1", "EX", tonumber(ARGV[8]))
 
     local response_json = cjson.encode({
         conductor_id = ARGV[2],
@@ -744,25 +782,30 @@ end
 
 -- 3. Lógica atómica de LIBERADO
 if ARGV[1] == "LIBERADO" then
-    local current_holder = redis.call("HGET", KEYS[2], "solicitud_id")
-    if current_holder and current_holder ~= ARGV[3] then
-        return {"409", "SOLICITUD_NO_COINCIDE", ""}
-    end
-
     local result_code = "RELEASED"
     local es_idempotente = false
 
-    if current_holder then
-        -- Libera la reserva activa y marca la combinación conductor + solicitud como cerrada
-        redis.call("DEL", KEYS[2])
-        redis.call("SET", KEYS[3], "1", "EX", tonumber(ARGV[8]))
-    elseif redis.call("EXISTS", KEYS[3]) == 0 then
-        -- Sin reserva activa ni cerrada: nunca existió una reserva para esta combinación
-        return {"404", "RESERVA_NO_ENCONTRADA", ""}
-    else
-        -- Ya estaba cerrada: liberar de nuevo con otra clave no tiene efecto y responde 200
+    if redis.call("EXISTS", KEYS[3]) == 1 then
+        -- Ya estaba cerrada explícitamente: idempotente 200 sin afectar posibles reservas nuevas de otra solicitud
         result_code = "ALREADY_CLOSED"
         es_idempotente = true
+    else
+        local current_holder = redis.call("HGET", KEYS[2], "solicitud_id")
+        if current_holder == ARGV[3] then
+            -- Libera la reserva activa y marca la combinación conductor + solicitud como cerrada
+            redis.call("DEL", KEYS[2])
+            redis.call("SET", KEYS[3], "1", "EX", tonumber(ARGV[8]))
+        elseif redis.call("EXISTS", KEYS[4]) == 1 then
+            -- La reserva existió y venció por TTL: se marca cerrada y responde 200 idempotente
+            redis.call("SET", KEYS[3], "1", "EX", tonumber(ARGV[8]))
+            result_code = "ALREADY_CLOSED"
+            es_idempotente = true
+        elseif current_holder then
+            return {"409", "SOLICITUD_NO_COINCIDE", ""}
+        else
+            -- Sin reserva activa, cerrada ni vencida: nunca existió para esta combinación
+            return {"404", "RESERVA_NO_ENCONTRADA", ""}
+        end
     end
 
     local response_json = cjson.encode({
@@ -800,22 +843,35 @@ app.post('/api/v1/conductores/:conductor_id/reserva', async (req: Request, res: 
         });
     }
 
-    // 2. Validar body: estado_temporal (en mayúsculas) y solicitud_id obligatorios (400 si fallan)
-    const body = req.body || {};
-    const rawEstado = body.estado_temporal;
-    const rawSol = body.solicitud_id;
+    // 2. Validar body: objeto JSON sin campos extra, estado_temporal y solicitud_id obligatorios (400 si fallan)
+    const body = req.body;
+    if (!esObjetoJson(body)) {
+        return sendProblem(req, res, {
+            status: 400,
+            type: '/errores/datos-reserva-invalidos',
+            title: 'Datos de reserva inválidos',
+            detail: 'El cuerpo debe ser un objeto JSON.',
+            code: 'VALIDACION_RESERVA'
+        });
+    }
 
-    const estado_temporal = (
-        typeof rawEstado === 'string'
-            ? rawEstado
-            : (Array.isArray(rawEstado) ? String(rawEstado[0]) : '')
-    ).trim().toUpperCase();
+    const campoAjeno = Object.keys(body).find(campo => !CAMPOS_RESERVA.has(campo));
+    if (campoAjeno) {
+        return sendProblem(req, res, {
+            status: 400,
+            type: '/errores/datos-reserva-invalidos',
+            title: 'Datos de reserva inválidos',
+            detail: `El campo ${campoAjeno} no está permitido.`,
+            code: 'VALIDACION_RESERVA'
+        });
+    }
 
-    const solicitud_id = (
-        typeof rawSol === 'string'
-            ? rawSol
-            : (Array.isArray(rawSol) ? String(rawSol[0]) : '')
-    ).trim();
+    const estado_temporal = typeof body.estado_temporal === 'string'
+        ? body.estado_temporal.trim().toUpperCase()
+        : '';
+    const solicitud_id = typeof body.solicitud_id === 'string'
+        ? body.solicitud_id.trim()
+        : '';
 
     if ((estado_temporal !== 'RESERVADO' && estado_temporal !== 'LIBERADO') || !solicitud_id) {
         return sendProblem(req, res, {
@@ -839,10 +895,11 @@ app.post('/api/v1/conductores/:conductor_id/reserva', async (req: Request, res: 
         // 4. Ejecución atómica en Redis mediante Script Lua
         const result = (await trazarRedis('EVAL', () => redisClient.eval(
             LUA_RESERVA_IDEMPOTENTE,
-            3,
+            4,
             `idempotencia:${idempotencyKey}`,
             `conductor:${conductor_id}:reserva`,
             `reserva_cerrada:${conductor_id}:${solicitud_id}`,
+            `reserva_ciclo:${conductor_id}:${solicitud_id}`,
             estado_temporal,
             conductor_id,
             solicitud_id,
@@ -939,7 +996,51 @@ app.post('/api/v1/conductores/:conductor_id/reserva', async (req: Request, res: 
 
 
 // ESTIMACIÓN DE RUTAS
+function validarCoordenadaQuery(valor: unknown, nombre: string, min: number, max: number): string | null {
+    if (typeof valor !== 'string' || valor.trim() === '') {
+        return `El parámetro ${nombre} es obligatorio.`;
+    }
+    const numero = Number(valor);
+    if (!Number.isFinite(numero) || numero < min || numero > max) {
+        return `${nombre} debe ser un número entre ${min} y ${max}.`;
+    }
+    return null;
+}
+
 app.get('/api/v1/rutas/estimacion', (req: Request, res: Response) => {
+    const errorCoord =
+        validarCoordenadaQuery(req.query.origen_latitud, 'origen_latitud', -90, 90) ??
+        validarCoordenadaQuery(req.query.origen_longitud, 'origen_longitud', -180, 180) ??
+        validarCoordenadaQuery(req.query.destino_latitud, 'destino_latitud', -90, 90) ??
+        validarCoordenadaQuery(req.query.destino_longitud, 'destino_longitud', -180, 180);
+
+    if (errorCoord) {
+        return sendProblem(req, res, {
+            status: 400,
+            title: 'Solicitud inválida',
+            detail: errorCoord
+        });
+    }
+
+    const qTipo = req.query.tipo_vehiculo;
+    if (qTipo !== undefined) {
+        if (typeof qTipo !== 'string' || qTipo.trim() === '') {
+            return sendProblem(req, res, {
+                status: 400,
+                title: 'Solicitud inválida',
+                detail: 'tipo_vehiculo debe ser AUTO o MOTO.'
+            });
+        }
+        const tipoNormalizado = qTipo.trim().toUpperCase();
+        if (tipoNormalizado !== 'AUTO' && tipoNormalizado !== 'MOTO') {
+            return sendProblem(req, res, {
+                status: 400,
+                title: 'Solicitud inválida',
+                detail: 'tipo_vehiculo debe ser AUTO o MOTO.'
+            });
+        }
+    }
+
     res.setHeader('Cache-Control', 'no-store');
     return res.status(200).json({
         distancia_estimada_km: 6.8,
@@ -951,11 +1052,67 @@ app.get('/api/v1/rutas/estimacion', (req: Request, res: Response) => {
 
 
 // GEOCODIFICACIÓN
+const CAMPOS_GEOCODIFICACION = new Set(['direccion', 'localidad', 'pais']);
+
 app.post('/api/v1/geocodificaciones', (req: Request, res: Response) => {
-    const body = req.body || {};
-    const direccion = String(body.direccion || '');
-    const localidad = String(body.localidad || 'Resistencia');
-    const pais = String(body.pais || '');
+    const body = req.body;
+
+    if (!esObjetoJson(body)) {
+        return sendProblem(req, res, {
+            status: 400,
+            title: 'Solicitud inválida',
+            detail: 'El cuerpo debe ser un objeto JSON.'
+        });
+    }
+
+    const campoAjeno = Object.keys(body).find(campo => !CAMPOS_GEOCODIFICACION.has(campo));
+    if (campoAjeno) {
+        return sendProblem(req, res, {
+            status: 400,
+            title: 'Solicitud inválida',
+            detail: `El campo ${campoAjeno} no está permitido.`
+        });
+    }
+
+    if (typeof body.direccion !== 'string') {
+        return sendProblem(req, res, {
+            status: 400,
+            title: 'Solicitud inválida',
+            detail: 'direccion es obligatoria y debe tener entre 1 y 300 caracteres.'
+        });
+    }
+    const direccion = body.direccion.trim();
+    if (direccion.length < 1 || direccion.length > 300) {
+        return sendProblem(req, res, {
+            status: 400,
+            title: 'Solicitud inválida',
+            detail: 'direccion es obligatoria y debe tener entre 1 y 300 caracteres.'
+        });
+    }
+
+    if (typeof body.pais !== 'string' || !/^[A-Za-z]{2}$/.test(body.pais.trim())) {
+        return sendProblem(req, res, {
+            status: 400,
+            title: 'Solicitud inválida',
+            detail: 'pais es obligatorio y debe ser un código ISO 3166-1 alfa-2 de 2 letras (ej. AR).'
+        });
+    }
+    const pais = body.pais.trim().toUpperCase();
+
+    let localidad = 'Resistencia';
+    if (body.localidad !== undefined) {
+        if (typeof body.localidad !== 'string' || body.localidad.trim().length > 120) {
+            return sendProblem(req, res, {
+                status: 400,
+                title: 'Solicitud inválida',
+                detail: 'localidad debe ser un texto de hasta 120 caracteres.'
+            });
+        }
+        if (body.localidad.trim() !== '') {
+            localidad = body.localidad.trim();
+        }
+    }
+
     return res.status(200).json({
         coincidencias: [
             {
