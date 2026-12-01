@@ -1,5 +1,5 @@
 import express from 'express';
-import type { Request, Response, NextFunction } from 'express';
+import type { Request, Response } from 'express';
 import { Redis } from 'ioredis';
 import swaggerUi from 'swagger-ui-express';
 import YAML from 'yamljs';
@@ -14,7 +14,6 @@ import {
 import { requestId, REQUEST_ID_HEADER } from './middleware/requestId.js';
 import { autenticacion, autenticacionActiva } from './middleware/autenticacion.js';
 import { sendProblem, logError, notFoundHandler, errorHandler } from './errors/problem.js';
-import crypto from 'node:crypto';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -657,7 +656,7 @@ app.get('/api/v1/conductores/cercanos', async (req: Request, res: Response): Pro
 // RESERVA TEMPORAL O LIBERACIÓN
 const LUA_RESERVA_IDEMPOTENTE = `
 -- KEYS[1] = idempotencia:{idempotency_key}
--- KEYS[2] = conductor:{conductor_id}:reserva
+-- KEYS[2] = conductor:{conductor_id}:reserva (Hash)
 -- KEYS[3] = reserva_cerrada:{conductor_id}:{solicitud_id}
 -- ARGV[1] = estado_temporal ("RESERVADO" o "LIBERADO")
 -- ARGV[2] = conductor_id
@@ -668,7 +667,7 @@ const LUA_RESERVA_IDEMPOTENTE = `
 -- ARGV[7] = hold_ttl (600)
 -- ARGV[8] = idempotencia_ttl (10800)
 
--- 1. Verificar si la Idempotency-Key ya existe
+-- 1. Verificar si la Idempotency-Key ya existe (ventana de 3 horas)
 if redis.call("EXISTS", KEYS[1]) == 1 then
     local saved_hash = redis.call("HGET", KEYS[1], "request_hash")
     if saved_hash ~= ARGV[4] then
@@ -686,22 +685,72 @@ if ARGV[1] == "RESERVADO" then
         return {"409", "SOLICITUD_YA_CERRADA", ""}
     end
 
-    local current_holder = redis.call("GET", KEYS[2])
+    local current_holder = redis.call("HGET", KEYS[2], "solicitud_id")
     if current_holder then
         if current_holder ~= ARGV[3] then
             return {"409", "CONDUCTOR_RESERVADO", ""}
         end
-    else
-        redis.call("SET", KEYS[2], ARGV[3], "EX", tonumber(ARGV[7]))
+
+        -- Misma solicitud_id con otra Idempotency-Key mientras sigue activa:
+        -- 200 con la reserva original, sin extender el TTL
+        local orig_actualizado = redis.call("HGET", KEYS[2], "actualizado_en") or ARGV[5]
+        local orig_expira = redis.call("HGET", KEYS[2], "expira_en") or ARGV[6]
+        local response_json = cjson.encode({
+            conductor_id = ARGV[2],
+            solicitud_id = ARGV[3],
+            estado_temporal = "RESERVADO",
+            actualizado_en = orig_actualizado,
+            expira_en = orig_expira,
+            idempotente = true
+        })
+
+        redis.call("HSET", KEYS[1],
+            "request_hash", ARGV[4],
+            "status_code", "200",
+            "response_body", response_json
+        )
+        redis.call("EXPIRE", KEYS[1], tonumber(ARGV[8]))
+
+        return {"200", "ALREADY_RESERVED", response_json}
     end
+
+    -- Crear nueva reserva temporal como Hash con TTL fijo de 10 minutos
+    redis.call("HSET", KEYS[2],
+        "solicitud_id", ARGV[3],
+        "estado_temporal", "RESERVADO",
+        "actualizado_en", ARGV[5],
+        "expira_en", ARGV[6]
+    )
+    redis.call("EXPIRE", KEYS[2], tonumber(ARGV[7]))
+
+    local response_json = cjson.encode({
+        conductor_id = ARGV[2],
+        solicitud_id = ARGV[3],
+        estado_temporal = "RESERVADO",
+        actualizado_en = ARGV[5],
+        expira_en = ARGV[6],
+        idempotente = false
+    })
+
+    redis.call("HSET", KEYS[1],
+        "request_hash", ARGV[4],
+        "status_code", "201",
+        "response_body", response_json
+    )
+    redis.call("EXPIRE", KEYS[1], tonumber(ARGV[8]))
+
+    return {"201", "CREATED", response_json}
 end
 
 -- 3. Lógica atómica de LIBERADO
 if ARGV[1] == "LIBERADO" then
-    local current_holder = redis.call("GET", KEYS[2])
+    local current_holder = redis.call("HGET", KEYS[2], "solicitud_id")
     if current_holder and current_holder ~= ARGV[3] then
         return {"409", "SOLICITUD_NO_COINCIDE", ""}
     end
+
+    local result_code = "RELEASED"
+    local es_idempotente = false
 
     if current_holder then
         -- Libera la reserva activa y marca la combinación conductor + solicitud como cerrada
@@ -710,47 +759,43 @@ if ARGV[1] == "LIBERADO" then
     elseif redis.call("EXISTS", KEYS[3]) == 0 then
         -- Sin reserva activa ni cerrada: nunca existió una reserva para esta combinación
         return {"404", "RESERVA_NO_ENCONTRADA", ""}
+    else
+        -- Ya estaba cerrada: liberar de nuevo con otra clave no tiene efecto y responde 200
+        result_code = "ALREADY_CLOSED"
+        es_idempotente = true
     end
-    -- Si ya estaba cerrada, liberar de nuevo no tiene efecto y responde 200 (LIBERADO)
+
+    local response_json = cjson.encode({
+        conductor_id = ARGV[2],
+        solicitud_id = ARGV[3],
+        estado_temporal = "LIBERADO",
+        actualizado_en = ARGV[5],
+        idempotente = es_idempotente
+    })
+
+    redis.call("HSET", KEYS[1],
+        "request_hash", ARGV[4],
+        "status_code", "200",
+        "response_body", response_json
+    )
+    redis.call("EXPIRE", KEYS[1], tonumber(ARGV[8]))
+
+    return {"200", result_code, response_json}
 end
-
--- 4. Construir y guardar la respuesta de idempotencia con TTL de 3 horas
-local status_code = "200"
-if ARGV[1] == "RESERVADO" then
-    status_code = "201"
-end
-
-local response_json = cjson.encode({
-    conductor_id = ARGV[2],
-    solicitud_id = ARGV[3],
-    estado_temporal = ARGV[1],
-    actualizado_en = ARGV[5],
-    expira_en = ARGV[6],
-    idempotente = false
-})
-
-redis.call("HSET", KEYS[1],
-    "request_hash", ARGV[4],
-    "status_code", status_code,
-    "response_body", response_json
-)
-redis.call("EXPIRE", KEYS[1], tonumber(ARGV[8]))
-
-return {status_code, "OK", response_json}
 `;
 
 app.post('/api/v1/conductores/:conductor_id/reserva', async (req: Request, res: Response): Promise<any> => {
     const conductor_id = String(req.params.conductor_id);
 
-    // 1. Header Idempotency-Key obligatorio (400 si falta)
+    // 1. Header Idempotency-Key obligatorio (1 a 255 caracteres según contrato)
     const rawIdempotencyKey = req.header('Idempotency-Key');
     const idempotencyKey = typeof rawIdempotencyKey === 'string' ? rawIdempotencyKey.trim() : '';
-    if (!idempotencyKey) {
+    if (!idempotencyKey || idempotencyKey.length > 255) {
         return sendProblem(req, res, {
             status: 400,
             type: '/errores/idempotency-key-requerida',
             title: 'Header Idempotency-Key obligatorio',
-            detail: 'Debe enviar una clave única en el header Idempotency-Key.',
+            detail: 'Debe enviar una clave única de entre 1 y 255 caracteres en el header Idempotency-Key.',
             code: 'IDEMPOTENCY_KEY_REQUERIDA'
         });
     }
@@ -783,17 +828,16 @@ app.post('/api/v1/conductores/:conductor_id/reserva', async (req: Request, res: 
     }
 
     // 3. Calcular Hash SHA-256 del pedido (conductor, estado y solicitud)
-    const requestHash = crypto
-        .createHash('sha256')
+    const requestHash = createHash('sha256')
         .update(JSON.stringify({ conductor_id, estado_temporal, solicitud_id }))
         .digest('hex');
 
     const actualizado_en = new Date().toISOString();
     const expira_en = new Date(Date.now() + HOLD_DURACION_SEGUNDOS * 1000).toISOString();
 
-    try {   
+    try {
         // 4. Ejecución atómica en Redis mediante Script Lua
-        const result = (await redisClient.eval(
+        const result = (await trazarRedis('EVAL', () => redisClient.eval(
             LUA_RESERVA_IDEMPOTENTE,
             3,
             `idempotencia:${idempotencyKey}`,
@@ -807,7 +851,7 @@ app.post('/api/v1/conductores/:conductor_id/reserva', async (req: Request, res: 
             expira_en,
             String(HOLD_DURACION_SEGUNDOS),
             String(IDEMPOTENCIA_TTL_SEGUNDOS)
-        )) as [string, string, string];
+        ))) as [string, string, string];
 
         const statusCode = Number(result[0]);
         const code = result[1];
@@ -826,6 +870,7 @@ app.post('/api/v1/conductores/:conductor_id/reserva', async (req: Request, res: 
 
         // 5b. Conflictos de reserva existentes -> 409
         if (code === 'CONDUCTOR_RESERVADO') {
+            registrarReserva('conflicto');
             return sendProblem(req, res, {
                 status: 409,
                 type: '/errores/conductor-reservado',
@@ -836,6 +881,7 @@ app.post('/api/v1/conductores/:conductor_id/reserva', async (req: Request, res: 
         }
 
         if (code === 'SOLICITUD_YA_CERRADA') {
+            registrarReserva('conflicto');
             return sendProblem(req, res, {
                 status: 409,
                 type: '/errores/solicitud-ya-cerrada',
@@ -857,6 +903,7 @@ app.post('/api/v1/conductores/:conductor_id/reserva', async (req: Request, res: 
         }
 
         if (code === 'SOLICITUD_NO_COINCIDE') {
+            registrarReserva('conflicto');
             return sendProblem(req, res, {
                 status: 409,
                 type: '/errores/conflicto-reserva',
@@ -870,14 +917,20 @@ app.post('/api/v1/conductores/:conductor_id/reserva', async (req: Request, res: 
         const parsed = JSON.parse(rawJson);
         if (code === 'IDEMPOTENT_REPLAY') {
             parsed.idempotente = true;
+            registrarReserva('idempotente');
+        } else if (code === 'CREATED') {
+            registrarReserva('creada');
+        } else if (code === 'RELEASED') {
+            registrarReserva('liberada');
+        } else if (code === 'ALREADY_RESERVED' || code === 'ALREADY_CLOSED') {
+            registrarReserva('idempotente');
         }
 
         return res.status(statusCode).json(parsed);
     } catch (error) {
-        console.error('Error en reserva temporal:', error);
+        logError(req, error);
         return sendProblem(req, res, {
             status: 500,
-            type: '/errores/interno',
             title: 'Error interno',
             detail: 'Error interno al procesar reserva.'
         });
