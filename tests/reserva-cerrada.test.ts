@@ -41,14 +41,15 @@ describe('POST reserva — reserva cerrada', () => {
         vi.clearAllMocks();
     });
 
-    it('le pasa al script la clave reserva_cerrada:{conductor_id}:{solicitud_id} como quinta clave', async () => {
+    it('le pasa al script la clave reserva_cerrada:{conductor_id}:{solicitud_id} como tercera clave', async () => {
         redis.eval.mockResolvedValue(respuestaOk('LIBERADO'));
 
         await pedir('LIBERADO');
 
+        // Argumentos de eval: [script, cantidad de claves, clave 1, clave 2, clave 3, ...]
         const [, cantidadClaves, ...resto] = redis.eval.mock.calls[0];
-        expect(cantidadClaves).toBe(5);
-        expect(resto[4]).toBe(`reserva_cerrada:${CONDUCTOR}:${SOLICITUD}`);
+        expect(cantidadClaves).toBe(4);
+        expect(resto[2]).toBe(`reserva_cerrada:${CONDUCTOR}:${SOLICITUD}`);
     });
 
     it('el script marca la reserva como cerrada al liberar y la revisa al reservar', async () => {
@@ -57,7 +58,7 @@ describe('POST reserva — reserva cerrada', () => {
         await pedir('LIBERADO');
 
         const script: string = redis.eval.mock.calls[0][0];
-        expect(script).toContain('redis.call("SET", KEYS[5], "1", "EX", tonumber(ARGV[8]))');
+        expect(script).toContain('redis.call("SET", KEYS[3], "1", "EX", tonumber(ARGV[8]))');
         expect(script).toContain('return {"409", "SOLICITUD_YA_CERRADA", ""}');
         expect(script).toContain('return {"404", "RESERVA_NO_ENCONTRADA", ""}');
     });

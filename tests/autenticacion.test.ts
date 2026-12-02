@@ -12,7 +12,10 @@ vi.mock('ioredis', () => ({
 import { app } from '../src/index.js';
 
 const SECRETO = 'secreto-de-prueba-con-al-menos-32-caracteres';
-const RUTA = '/api/v1/rutas/estimacion';
+// La ruta exige las 4 coordenadas (si faltan responde 400 antes de calcular nada): Plaza 25 de Mayo -> UTN FRRe
+const RUTA =
+    '/api/v1/rutas/estimacion' +
+    '?origen_latitud=-27.4511&origen_longitud=-58.9867&destino_latitud=-27.4514&destino_longitud=-58.9790';
 
 // Firma un token como lo haría M1
 async function crearToken(opciones: { secreto?: string; vence?: string; emisor?: string } = {}) {
@@ -26,9 +29,19 @@ async function crearToken(opciones: { secreto?: string; vence?: string; emisor?:
 }
 
 describe('Autenticación JWT', () => {
+    // Estos tests definen su propia configuración JWT y no dependen del .env de nadie:
+    // se limpia todo lo que pueda venir de la terminal o del sistema para que el resultado sea el mismo en cualquier PC.
+    const VARIABLES_JWT = ['JWT_SECRETO', 'JWT_JWKS_URL', 'JWT_EMISOR', 'JWT_AUDIENCIA'];
+
+    beforeEach(() => {
+        for (const nombre of VARIABLES_JWT) delete process.env[nombre];
+        // Sin clave de ORS la ruta usa el cálculo local: no sale a internet ni gasta cuota de HeiGIT
+        vi.stubEnv('ORS_API_KEY', '');
+    });
+
     afterEach(() => {
-        delete process.env.JWT_SECRETO;
-        delete process.env.JWT_EMISOR;
+        for (const nombre of VARIABLES_JWT) delete process.env[nombre];
+        vi.unstubAllEnvs();
     });
 
     describe('sin configurar (JWT_SECRETO vacío)', () => {

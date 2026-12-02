@@ -24,6 +24,7 @@ const { redisMock, pipelineMock } = vi.hoisted(() => {
     return {
         pipelineMock,
         redisMock: {
+            eval: vi.fn(),
             set: vi.fn(),
             get: vi.fn(),
             del: vi.fn(),
@@ -59,62 +60,95 @@ beforeEach(() => {
 });
 
 describe('POST /api/v1/conductores/:conductor_id/reserva', () => {
+    // La reserva corre dentro de un script Lua en Redis (redisClient.eval).
+    // Estos tests simulan lo que devuelve el script: [código HTTP, código interno, JSON de respuesta]
+    // y verifican que la API lo traduzca bien. El script en sí se prueba contra un Redis real.
     const ruta = '/api/v1/conductores/7/reserva';
 
-    it('crea la reserva y retira al conductor de disponibles', async () => {
-        redisMock.set.mockResolvedValue('OK');
+    function pedir(estado_temporal: string, clave = 'clave-1') {
+        return request(app)
+            .post(ruta)
+            .set('Idempotency-Key', clave)
+            .send({ estado_temporal, solicitud_id: 's1' });
+    }
 
-        const respuesta = await request(app).post(ruta).send({ estado_temporal: 'RESERVADO', solicitud_id: 's1' });
+    function respuestaDelScript(codigoHttp: string, codigo: string, estado_temporal: string, idempotente = false) {
+        return [codigoHttp, codigo, JSON.stringify({
+            conductor_id: '7', solicitud_id: 's1', estado_temporal,
+            actualizado_en: '2026-12-01T00:00:00.000Z', idempotente
+        })];
+    }
 
-        expect(respuesta.status).toBe(200);
+    it('crea la reserva y responde 201', async () => {
+        redisMock.eval.mockResolvedValue(respuestaDelScript('201', 'CREATED', 'RESERVADO'));
+
+        const respuesta = await pedir('RESERVADO');
+
+        expect(respuesta.status).toBe(201);
         expect(respuesta.body.estado_temporal).toBe('RESERVADO');
-        expect(redisMock.set).toHaveBeenCalledWith('conductor:7:reserva', 's1', 'EX', 600, 'NX');
-        expect(redisMock.srem).toHaveBeenCalledWith('conductores:disponibles:AUTO', '7');
-        expect(redisMock.srem).toHaveBeenCalledWith('conductores:disponibles:MOTO', '7');
+        // Argumentos de eval: [script, cantidad de claves, clave de idempotencia, clave de la reserva, ...]
+        const args = redisMock.eval.mock.calls[0];
+        expect(args[2]).toBe('idempotencia:clave-1');
+        expect(args[3]).toBe('conductor:7:reserva');
     });
 
-    it('acepta repetir la reserva del mismo titular', async () => {
-        redisMock.set.mockResolvedValue(null);
-        redisMock.get.mockResolvedValue('s1');
+    it('acepta repetir la reserva del mismo titular (200 idempotente)', async () => {
+        redisMock.eval.mockResolvedValue(respuestaDelScript('200', 'ALREADY_RESERVED', 'RESERVADO', true));
 
-        const respuesta = await request(app).post(ruta).send({ estado_temporal: 'RESERVADO', solicitud_id: 's1' });
+        const respuesta = await pedir('RESERVADO');
 
         expect(respuesta.status).toBe(200);
+        expect(respuesta.body.idempotente).toBe(true);
     });
 
     it('devuelve 409 si otra solicitud ya reservó', async () => {
-        redisMock.set.mockResolvedValue(null);
-        redisMock.get.mockResolvedValue('otra');
+        redisMock.eval.mockResolvedValue(['409', 'CONDUCTOR_RESERVADO', '']);
 
-        const respuesta = await request(app).post(ruta).send({ estado_temporal: 'RESERVADO', solicitud_id: 's1' });
+        const respuesta = await pedir('RESERVADO');
 
         expect(respuesta.status).toBe(409);
         expect(respuesta.body.code).toBe('CONDUCTOR_RESERVADO');
     });
 
     it('libera la reserva del mismo titular', async () => {
-        redisMock.get.mockResolvedValue('s1');
-        redisMock.del.mockResolvedValue(1);
+        redisMock.eval.mockResolvedValue(respuestaDelScript('200', 'RELEASED', 'LIBERADO'));
 
-        const respuesta = await request(app).post(ruta).send({ estado_temporal: 'LIBERADO', solicitud_id: 's1' });
+        const respuesta = await pedir('LIBERADO');
 
         expect(respuesta.status).toBe(200);
-        expect(redisMock.del).toHaveBeenCalledWith('conductor:7:reserva');
+        expect(respuesta.body.estado_temporal).toBe('LIBERADO');
     });
 
     it('devuelve 409 si otra solicitud intenta liberar', async () => {
-        redisMock.get.mockResolvedValue('otra');
+        redisMock.eval.mockResolvedValue(['409', 'SOLICITUD_NO_COINCIDE', '']);
 
-        const respuesta = await request(app).post(ruta).send({ estado_temporal: 'LIBERADO', solicitud_id: 's1' });
+        const respuesta = await pedir('LIBERADO');
 
         expect(respuesta.status).toBe(409);
-        expect(redisMock.del).not.toHaveBeenCalled();
+        expect(respuesta.body.code).toBe('SOLICITUD_NO_COINCIDE');
+    });
+
+    it('devuelve 400 si falta el header Idempotency-Key, sin tocar Redis', async () => {
+        const respuesta = await request(app).post(ruta).send({ estado_temporal: 'RESERVADO', solicitud_id: 's1' });
+
+        expect(respuesta.status).toBe(400);
+        expect(respuesta.body.code).toBe('IDEMPOTENCY_KEY_REQUERIDA');
+        expect(redisMock.eval).not.toHaveBeenCalled();
+    });
+
+    it('devuelve 422 si la misma Idempotency-Key se reutiliza con otro pedido', async () => {
+        redisMock.eval.mockResolvedValue(['422', 'IDEMPOTENCY_PAYLOAD_MISMATCH', '']);
+
+        const respuesta = await pedir('RESERVADO');
+
+        expect(respuesta.status).toBe(422);
+        expect(respuesta.body.code).toBe('IDEMPOTENCY_PAYLOAD_MISMATCH');
     });
 
     it('devuelve 500 si falla Redis', async () => {
-        redisMock.set.mockRejectedValue(new Error('redis caído'));
+        redisMock.eval.mockRejectedValue(new Error('redis caído'));
 
-        const respuesta = await request(app).post(ruta).send({ estado_temporal: 'RESERVADO', solicitud_id: 's1' });
+        const respuesta = await pedir('RESERVADO');
 
         expect(respuesta.status).toBe(500);
     });

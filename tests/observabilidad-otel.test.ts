@@ -22,6 +22,8 @@ const { directorioLogs, limiteArchivo } = await vi.hoisted(async () => {
     process.env.OTEL_METRIC_EXPORT_INTERVAL = '3600000';
     delete process.env.OTEL_SDK_DISABLED;
     delete process.env.OTEL_SERVICE_NAME;
+    // Sin clave de ORS la ruta de estimación usa el cálculo local: no sale a internet
+    delete process.env.ORS_API_KEY;
     return { directorioLogs: directorio, limiteArchivo: limite };
 });
 
@@ -58,13 +60,24 @@ vi.mock('node:fs/promises', async importOriginal => {
     return { ...real, appendFile: vi.fn(real.appendFile) };
 });
 
-const { redisMock } = vi.hoisted(() => ({
-    redisMock: {
-        hset: vi.fn(), hgetall: vi.fn(), geoadd: vi.fn(), set: vi.fn(), get: vi.fn(), del: vi.fn(),
-        sadd: vi.fn(), srem: vi.fn(), geosearch: vi.fn(), exists: vi.fn(), sismember: vi.fn(),
-        smembers: vi.fn(), ping: vi.fn()
-    }
-}));
+const { redisMock } = vi.hoisted(() => {
+    // Transacción de Redis (multi): los comandos se encadenan y exec los confirma todos juntos
+    const transaccion: any = {};
+    transaccion.hset = vi.fn(() => transaccion);
+    transaccion.expire = vi.fn(() => transaccion);
+    transaccion.geoadd = vi.fn(() => transaccion);
+    transaccion.exec = vi.fn(async () => [[null, 1], [null, 1], [null, 1]]);
+
+    return {
+        redisMock: {
+            hset: vi.fn(), hgetall: vi.fn(), geoadd: vi.fn(), set: vi.fn(), get: vi.fn(), del: vi.fn(),
+            sadd: vi.fn(), srem: vi.fn(), geosearch: vi.fn(), exists: vi.fn(), sismember: vi.fn(),
+            smembers: vi.fn(), ping: vi.fn(),
+            eval: vi.fn(),
+            multi: vi.fn(() => transaccion)
+        }
+    };
+});
 
 vi.mock('ioredis', () => ({ Redis: vi.fn(function () { return redisMock; }) }));
 
@@ -73,6 +86,10 @@ import { app } from '../src/index.js';
 import { cerrarObservabilidad, trazarRedis } from '../src/observabilidad.js';
 
 const archivoLog = join(directorioLogs, 'app.log');
+// La estimación exige las 4 coordenadas (si faltan responde 400): Plaza 25 de Mayo -> UTN FRRe
+const RUTA_ESTIMACION =
+    '/api/v1/rutas/estimacion' +
+    '?origen_latitud=-27.4511&origen_longitud=-58.9867&destino_latitud=-27.4514&destino_longitud=-58.9790';
 const ERROR = 2; // SpanStatusCode.ERROR
 const SERVER = 1; // SpanKind.SERVER
 
@@ -108,7 +125,7 @@ afterAll(async () => {
 describe('Logs a archivo', () => {
     // Va primero: es la primera escritura del proceso, la que encuentra el archivo lleno.
     it('rota app.log al superar los 10 MB', async () => {
-        await request(app).get('/api/v1/rutas/estimacion').set('X-Request-ID', 'rotacion');
+        await request(app).get(RUTA_ESTIMACION).set('X-Request-ID', 'rotacion');
         const lineas = await lineasDelLog();
 
         expect(statSync(archivoLog + '.1').size).toBe(limiteArchivo);
@@ -119,11 +136,11 @@ describe('Logs a archivo', () => {
     it('si falla una escritura, la API responde igual y las siguientes se escriben', async () => {
         vi.mocked(appendFile).mockRejectedValueOnce(Object.assign(new Error('disco lleno'), { code: 'ENOSPC' }));
 
-        const conFalla = await request(app).get('/api/v1/rutas/estimacion').set('X-Request-ID', 'escritura-fallida');
+        const conFalla = await request(app).get(RUTA_ESTIMACION).set('X-Request-ID', 'escritura-fallida');
         expect(conFalla.status).toBe(200);
         await lineasDelLog();
 
-        await request(app).get('/api/v1/rutas/estimacion').set('X-Request-ID', 'escritura-posterior');
+        await request(app).get(RUTA_ESTIMACION).set('X-Request-ID', 'escritura-posterior');
         const lineas = await lineasDelLog();
 
         expect(lineas.some(linea => linea.request_id === 'escritura-fallida')).toBe(false);
@@ -262,27 +279,30 @@ describe('Métricas', () => {
 
     it('exporta las tres métricas del módulo, la latencia HTTP y el proceso', async () => {
         const ruta = '/api/v1/conductores/9/reserva';
-        redisMock.hset.mockResolvedValue(1);
+        redisMock.hgetall.mockResolvedValue({}); // sin ubicación previa
         redisMock.geosearch.mockResolvedValue([]);
 
-        await request(app).put('/api/v1/conductores/9/ubicacion').send({ latitud: -27.45, longitud: -58.98 });
+        // La reserva corre en un script Lua (eval): se simula lo que devuelve, [código HTTP, código interno, JSON]
+        const respuestaScript = (codigoHttp: string, codigo: string, estado: string) =>
+            [codigoHttp, codigo, JSON.stringify({ conductor_id: '9', solicitud_id: 's1', estado_temporal: estado })];
+        const reservar = (clave: string, estado_temporal: string) =>
+            request(app).post(ruta).set('Idempotency-Key', clave).send({ estado_temporal, solicitud_id: 's1' });
+
+        await request(app).put('/api/v1/conductores/9/ubicacion')
+            .send({ latitud: -27.45, longitud: -58.98, timestamp_ubicacion: '2026-11-08T10:00:00Z' });
         await request(app).get('/api/v1/conductores/cercanos?origen_latitud=-27.45&origen_longitud=-58.98&tipo_vehiculo=AUTO');
 
-        redisMock.set.mockResolvedValueOnce('OK');
-        await request(app).post(ruta).send({ estado_temporal: 'RESERVADO', solicitud_id: 's1' });
-        redisMock.set.mockResolvedValueOnce(null);
-        redisMock.get.mockResolvedValueOnce('s1');
-        await request(app).post(ruta).send({ estado_temporal: 'RESERVADO', solicitud_id: 's1' });
-        redisMock.set.mockResolvedValueOnce(null);
-        redisMock.get.mockResolvedValueOnce('otra');
-        await request(app).post(ruta).send({ estado_temporal: 'RESERVADO', solicitud_id: 's1' });
-        redisMock.get.mockResolvedValueOnce('s1');
-        redisMock.del.mockResolvedValueOnce(1);
-        await request(app).post(ruta).send({ estado_temporal: 'LIBERADO', solicitud_id: 's1' });
-        // Liberar otra vez, sin reserva activa: no suma otra liberación
-        redisMock.get.mockResolvedValueOnce(null);
-        redisMock.del.mockResolvedValueOnce(0);
-        await request(app).post(ruta).send({ estado_temporal: 'LIBERADO', solicitud_id: 's1' });
+        redisMock.eval.mockResolvedValueOnce(respuestaScript('201', 'CREATED', 'RESERVADO'));
+        await reservar('clave-1', 'RESERVADO');
+        redisMock.eval.mockResolvedValueOnce(respuestaScript('200', 'ALREADY_RESERVED', 'RESERVADO'));
+        await reservar('clave-2', 'RESERVADO');
+        redisMock.eval.mockResolvedValueOnce(['409', 'CONDUCTOR_RESERVADO', '']);
+        await reservar('clave-3', 'RESERVADO');
+        redisMock.eval.mockResolvedValueOnce(respuestaScript('200', 'RELEASED', 'LIBERADO'));
+        await reservar('clave-4', 'LIBERADO');
+        // Liberar otra vez, sin reserva activa: responde 404 y no suma otra liberación
+        redisMock.eval.mockResolvedValueOnce(['404', 'RESERVA_NO_ENCONTRADA', '']);
+        await reservar('clave-5', 'LIBERADO');
 
         await (metrics.getMeterProvider() as any).forceFlush();
 
