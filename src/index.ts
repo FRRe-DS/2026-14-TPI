@@ -1133,6 +1133,199 @@ app.get('/api/v1/conductores', async (req: Request, res: Response): Promise<any>
     }
 });
 
+// ENDPOINT HTML
+app.get('/api/v1/conductores', async (req: Request, res: Response): Promise<any> => {
+    try {
+        //Obtener todos los conductores del índice geográfico
+        const ids = await trazarRedis('ZRANGE', () =>
+            redisClient.zrange('conductores_geo', 0, -1)
+        );
+
+        if (ids.length === 0) {
+            res.setHeader('Cache-Control', 'no-store');
+
+            return res.status(200).json({
+                conductores: [],
+                generado_en: new Date().toISOString()
+            });
+        }
+
+        //Consultar ubicación, estado y reserva mediante un pipeline
+        const pipe = redisClient.pipeline();
+
+        for (const id of ids) {
+            pipe.hgetall(`conductor:${id}:ubicacion`);
+            pipe.hgetall(`conductor:${id}:estado`);
+            pipe.exists(`conductor:${id}:reserva`);
+        }
+
+        // Ejecutar el pipeline
+        const resultados = await trazarRedis(
+            'PIPELINE',
+            async () => {
+                const respuesta = await pipe.exec() ?? [];
+
+                for (const [error] of respuesta) {
+                    if (error) throw error;
+                }
+
+                return respuesta;
+            }
+        );
+
+        // Verificar que Redis haya devuelto todos los resultados esperados
+        if (resultados.length !== ids.length * 3) {
+            throw new Error(
+                'Redis devolvió una cantidad inesperada de resultados en el pipeline.'
+            );
+        }
+
+        const candidatos: Array<{
+            conductor_id: string;
+            latitud: number;
+            longitud: number;
+        }> = [];
+
+        const idsVencidos: string[] = [];
+
+        //Filtrar conductores según los datos de Redis
+        for (let i = 0; i < ids.length; i++) {
+            const base = i * 3;
+
+            const [, ubicacionHash] =
+                resultados[base] ?? [null, {}];
+
+            const [, estadoHash] =
+                resultados[base + 1] ?? [null, {}];
+
+            const [, existeReserva] =
+                resultados[base + 2] ?? [null, 0];
+
+            const ubicacion =
+                (ubicacionHash ?? {}) as Record<string, string>;
+
+            // Descartar ubicaciones inexistentes
+            if (Object.keys(ubicacion).length === 0) {
+                idsVencidos.push(ids[i]);
+                continue;
+            }
+
+            const estado =
+                (estadoHash ?? {}) as Record<string, string>;
+
+            //Solo conductores conectados y disponibles
+            if (
+                estado.connected !== 'true' ||
+                estado.available !== 'true'
+            ) {
+                continue;
+            }
+
+            // Excluir conductores con reserva activa
+            if (Number(existeReserva) === 1) {
+                continue;
+            }
+
+            //Obtener coordenadas directamente del hash de ubicación
+            const latitud = Number(ubicacion.latitud);
+            const longitud = Number(ubicacion.longitud);
+
+            // Validar coordenadas
+            if (
+                !Number.isFinite(latitud) ||
+                !Number.isFinite(longitud) ||
+                latitud < -90 ||
+                latitud > 90 ||
+                longitud < -180 ||
+                longitud > 180
+            ) {
+                idsVencidos.push(ids[i]);
+                continue;
+            }
+
+            candidatos.push({
+                conductor_id: ids[i],
+                latitud,
+                longitud
+            });
+        }
+
+        //Limpiar del índice geográfico los conductores vencidos
+        if (idsVencidos.length > 0) {
+            await trazarRedis('ZREM', () =>
+                redisClient.zrem('conductores_geo', ...idsVencidos)
+            );
+        }
+
+        //Si no hay candidatos, no consultar M3
+        if (candidatos.length === 0) {
+            res.setHeader('Cache-Control', 'no-store');
+
+            return res.status(200).json({
+                conductores: [],
+                generado_en: new Date().toISOString()
+            });
+        }
+
+        //Consultar M3 para validar los conductores candidatos
+        const datosM3 = await consultarConductoresM3(
+            candidatos.map(c => c.conductor_id),
+            req.id
+        );
+
+        // Validar habilitación y vehículo activo en M3
+        const conductores: Array<{
+            conductor_id: string;
+            tipo_vehiculo: string;
+            latitud: number;
+            longitud: number;
+        }> = [];
+
+        for (let i = 0; i < candidatos.length; i++) {
+            const candidato = candidatos[i];
+            const conductorM3 = datosM3[i];
+
+            let tipoVehiculo: string | null = null;
+
+            // Determinar el tipo de vehículo validado por M3
+            if (esConductorValidoEnM3(conductorM3, 'AUTO')) {
+                tipoVehiculo = 'AUTO';
+            } else if (esConductorValidoEnM3(conductorM3, 'MOTO')) {
+                tipoVehiculo = 'MOTO';
+            }
+
+            // Descartar conductores no habilitados o sin vehículo válido
+            if (!tipoVehiculo) {
+                continue;
+            }
+
+            conductores.push({
+                conductor_id: candidato.conductor_id,
+                tipo_vehiculo: tipoVehiculo,
+                latitud: candidato.latitud,
+                longitud: candidato.longitud
+            });
+        }
+
+        // Devolver los conductores válidos al HTML
+        res.setHeader('Cache-Control', 'no-store');
+
+        return res.status(200).json({
+            conductores,
+            generado_en: new Date().toISOString()
+        });
+
+    } catch (error) {
+        logError(req, error);
+
+        return sendProblem(req, res, {
+            status: 500,
+            title: 'Error interno',
+            detail: 'No se pudo listar los conductores.'
+        });
+    }
+});
+
 // Montar la interfaz de Swagger
 app.use('/docs', swaggerUi.serve, swaggerUi.setup(swaggerDocument));
 app.use(notFoundHandler);
