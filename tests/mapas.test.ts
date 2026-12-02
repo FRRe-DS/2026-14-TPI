@@ -1,5 +1,13 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import request from 'supertest';
+
+// Mock de Redis, estos tests solo prueban rutas y geocodificación (no usan Redis)
+vi.mock('ioredis', () => ({
+    Redis: vi.fn(function () {
+        return {};
+    })
+}));
+
 import { app } from '../src/index.js';
 
 // Helper que fabrica una respuesta con el formato GeoJSON real de HeiGIT / ORS

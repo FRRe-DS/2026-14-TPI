@@ -20,7 +20,7 @@ export default defineConfig(({ mode }) => {
                     test: {
                         name: 'unitarias',
                         include: ['tests/**/*.test.ts'],
-                        exclude: ['tests/**/*-externo.test.ts']
+                        exclude: ['tests/**/*-externo.test.ts', 'tests/**/*-redis.test.ts']
                     }
                 },
                 {
@@ -32,6 +32,15 @@ export default defineConfig(({ mode }) => {
                         // Red real: más margen que ORS_TIMEOUT_MS (4 s) y un reintento por cortes momentáneos
                         testTimeout: 15000,
                         retry: 1
+                    }
+                },
+                {
+                    extends: true,
+                    test: {
+                        name: 'redis',
+                        include: ['tests/**/*-redis.test.ts'],
+                        // Pruebas contra Redis real en Docker (incluye esperas cortas de TTL)
+                        testTimeout: 15000
                     }
                 }
             ]

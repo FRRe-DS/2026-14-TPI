@@ -134,6 +134,70 @@ Todas las respuestas incluyen el header de correlación `X-Request-Id` y los err
 * `503 Service Unavailable`: instancia no lista o dependencia externa (como M3) no disponible.
 
 
+## Pruebas automatizadas
+
+El proyecto utiliza **Vitest** dividido en tres suites independientes (`vitest.config.ts`). Si ejecutás `npm test` sin configuración adicional, corren todas las pruebas unitarias y se omiten automáticamente las que requieren Redis real o clave de HeiGIT.
+
+### 1. Suite unitaria (CI)
+
+Valida los endpoints, reglas de negocio, autenticación JWT, observabilidad OpenTelemetry, fallbacks de mapas y cumplimiento del contrato `contracts/openapi.yml` usando mocks en memoria (sin dependencias externas):
+
+```bash
+npm run test:unit
+```
+
+### 2. Suite de integración y concurrencia contra Redis real
+
+Ejecuta el script Lua atómico de reservas, búsquedas geoespaciales `GEOSEARCH`, vencimientos reales de TTL y carreras de concurrencia (`RNF-08`) contra un contenedor real de Redis.
+
+> **Advertencia:** usar siempre una instancia aislada de pruebas (por ejemplo, en el puerto `6380`), ya que la suite ejecuta `FLUSHDB` antes y después de correr.
+
+1. Levantar un contenedor temporal de Redis en Docker:
+
+   ```bash
+   docker run -d --rm --name m4-redis-test -p 127.0.0.1:6380:6379 redis:7-alpine
+   ```
+
+2. Ejecutar la suite apuntando `REDIS_TEST_URL` al contenedor:
+
+   - **PowerShell (Windows):**
+
+     ```powershell
+     $env:REDIS_TEST_URL = "redis://127.0.0.1:6380"
+     npm run test:redis
+     Remove-Item Env:REDIS_TEST_URL
+     ```
+
+   - **Bash (Linux / macOS):**
+
+     ```bash
+     REDIS_TEST_URL=redis://127.0.0.1:6380 npm run test:redis
+     ```
+
+3. Detener y eliminar el contenedor temporal al finalizar:
+
+   ```bash
+   docker stop m4-redis-test
+   ```
+
+### 3. Suite externa contra OpenRouteService / Pelias (HeiGIT)
+
+Verifica la integración HTTP real contra `api.heigit.org` para cálculo de rutas y geocodificación (se omite si `ORS_API_KEY` no está definida):
+
+- **PowerShell (Windows):**
+
+  ```powershell
+  $env:ORS_API_KEY = "<tu_api_key_heigit>"
+  npm run test:ors
+  Remove-Item Env:ORS_API_KEY
+  ```
+
+- **Bash (Linux / macOS):**
+
+  ```bash
+  ORS_API_KEY=<tu_api_key_heigit> npm run test:ors
+  ```
+
 ## Despliegue en AWS EC2
 
 Cada push a `main` despliega la imagen de ese commit después de que pasen
