@@ -181,5 +181,6 @@ jobs:
           }
           image="$IMAGE:$GITHUB_SHA"
           docker pull "$image"
-          docker save "$image" | gzip -1 | ssh_ec2 sudo docker load
-          ssh_ec2 bash -s -- "$GITHUB_SHA" < deploy/desplegar-ec2.sh
+          # El script viaja como argumento y la imagen por stdin, bajo el mismo bloqueo remoto.
+          remote_script=$(printf '%q' "$(< deploy/desplegar-ec2.sh)")
+          docker save "$image" | gzip -1 | ssh_ec2 "bash -c $remote_script -- $GITHUB_SHA --cargar-imagen"

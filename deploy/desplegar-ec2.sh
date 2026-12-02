@@ -3,15 +3,46 @@ set -euo pipefail
 
 commit="${1:?Falta el SHA a desplegar}"
 [[ "$commit" =~ ^[a-f0-9]{40}$ ]]
+cargar_imagen="${2:-}"
 
 cd "$HOME/m4-g14"
-exec 9> deploy/.despliegue.lock
+exec 9>> deploy/.despliegue.lock
 flock 9
 
-git fetch origin main
+previous_tag="$(sed -n 's/^IMAGE_TAG=//p' deploy/.env)"
+: "${previous_tag:?Falta IMAGE_TAG en deploy/.env}"
+
+limpiar_imagenes_anteriores() {
+  local repo=ghcr.io/frre-ds/m4-g14 tags tag imagen contenedores
+  tags=$(sudo docker image ls --filter "reference=$repo:*" --format '{{.Tag}}') || return
+  while IFS= read -r tag; do
+    [[ "$tag" =~ ^[a-f0-9]{40}$ && "$tag" != "$previous_tag" && "$tag" != "$commit" ]] || continue
+    imagen="$repo:$tag"
+    contenedores=$(sudo docker ps -aq --filter "ancestor=$imagen") || return
+    if [[ -z "$contenedores" ]]; then
+      sudo docker image rm "$imagen" || echo "No se pudo eliminar la imagen $imagen." >&2
+    fi
+  done <<< "$tags"
+}
+
+if [[ "$cargar_imagen" == --cargar-imagen ]]; then
+  limpiar_imagenes_anteriores
+fi
+
+git fetch origin main </dev/null
 if [[ "$(git rev-parse FETCH_HEAD)" != "$commit" ]]; then
   echo "main avanzó desde $commit; se omite el despliegue de ese commit."
+  if [[ "$cargar_imagen" == --cargar-imagen ]]; then
+    cat >/dev/null
+  fi
   exit 0
+fi
+
+if [[ "$cargar_imagen" == --cargar-imagen ]] && ! sudo docker load; then
+  echo 'Falló docker load. Espacio e inodos del sistema de archivos de containerd:' >&2
+  df -h / /var/lib/containerd >&2 || true
+  df -i / /var/lib/containerd >&2 || true
+  exit 1
 fi
 
 observability_file=deploy/observabilidad/compose.observabilidad.yml
@@ -44,8 +75,6 @@ check_observability() {
 }
 
 previous_commit="$(git rev-parse HEAD)"
-previous_tag="$(sed -n 's/^IMAGE_TAG=//p' deploy/.env)"
-: "${previous_tag:?Falta IMAGE_TAG en deploy/.env}"
 
 git checkout --detach "$commit"
 if ! start_observability "$commit" ||

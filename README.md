@@ -211,8 +211,11 @@ GitHub Secrets. Necesita `AWS_DEPLOY_SSH_KEY` y
 `AWS_DEPLOY_ROLE_ARN`, `AWS_DEPLOY_REGION`, `AWS_DEPLOY_EC2_ENDPOINT` y
 `AWS_DEPLOY_EC2_PRIVATE_IP`.
 
-El despliegue actualiza solo la API. Conserva Redis del ambiente y restaura 
-la versión anterior de la API si falla la comprobación de salud (`/health/ready`).
+El despliegue actualiza solo la API. Antes de cargar la imagen, elimina del
+host las imágenes de commits anteriores de G14 que ningún contenedor usa,
+y conserva la imagen configurada en `deploy/.env` para restaurarla si falla
+`/health/ready`. Si falla la carga, el job muestra el espacio y los inodos
+disponibles en el sistema de archivos de containerd.
 
 
 ## Observabilidad
