@@ -1,6 +1,6 @@
 # Redis de M4 (Ubicación y Dsiponibilidad)
 
-Redis guarda el estado dinámico de los conductores. Postgres/Supabase guarda lo durable (datos estáticos). El vínculo entre ambos es el 'conductorid'. 
+Redis es el único almacenamiento de M4: guarda el estado dinámico de los conductores. M4 no tiene base relacional porque no conserva historial; los datos permanentes (habilitación y tipo de vehículo) son de M3 y se le consultan a M3.
 Importante: las claves de Redis son internas de nuestra implementación, pero para mantener el mismo vocabulario, usamos los nombres de las variables pactadas en el contrato con los demás grupos.
 
 ## Unidades y formatos

@@ -15,9 +15,9 @@
 * Emilia RAPISARDA MARTÍNEZ ROLÓN
 * Ariana Milena RODRIGUEZ SCORDO
 * Victoria MARTIN RODICH
-* Rodrigo Mariano VALDEZ
 * Maximiliano SUSTER
 * Axel Josué TERUEL
+* Rodrigo Mariano VALDEZ
 
 
 # 1. Descripción del Módulo
@@ -48,9 +48,10 @@ El Módulo 4 (Ubicación y Disponibilidad) es responsable de gestionar y determi
 # 3. Requerimientos No Funcionales (RNF) y Decisiones de Arquitectura
 
 **RNF-01 (Libertad Tecnológica):**
-  * Lenguaje: Python.
-  * Runtime / Framework Backend: FastAPI.
-  * FastAPI utiliza Pydantic para el tipado estricto, lo que permite validar los datos en tiempo de ejecución y autogenerar la especificación OpenAPI (Swagger) directamente desde el código base. Esto elimina la necesidad de redactar contratos manualmente, reduce la fricción del desarrollo y asegura la consistencia de los datos entre microservicios.
+  * Lenguaje: TypeScript.
+  * Runtime / Framework Backend: Node.js con Express.
+  * Almacenamiento en memoria y geoespacial: Redis (`ioredis`).
+  * El proyecto sigue un enfoque *contract-first*: la especificación OpenAPI 3.1 (`contracts/openapi.yml`), acordada en conjunto con el Grupo 3, se expone de forma interactiva mediante `swagger-ui-express` en `/docs` y se valida en cada endpoint de `src/index.ts`.
 
 
 **RNF-03 (Contratos y Manejo de Errores):**
@@ -58,9 +59,11 @@ El Módulo 4 (Ubicación y Disponibilidad) es responsable de gestionar y determi
 
 
 **RNF-05 (Propiedad de Datos y Persistencia):**
-  * Base de datos: PostgreSQL hospedado en Supabase.
-  * Autonomía estricta de persistencia: queda prohibida la consulta o modificación directa sobre tablas pertenencias a otros módulos.
-  * *Para ver la guía de configuración de la base de datos, migraciones y convenciones, consultar la [Guía de Supabase en `/supabase`](./supabase/README.md)*.
+  * Almacenamiento: **solo Redis**. M4 maneja únicamente datos temporales (ubicaciones vigentes por 30 s, estado operativo actual, reservas temporales por 10 min y claves de idempotencia por 3 h), así que no necesita una base relacional ni conservar historial.
+  * Los datos permanentes (habilitación y tipo de vehículo) pertenecen a M3 y se le consultan a M3; M4 no los duplica.
+  * Autonomía estricta de persistencia: queda prohibida la consulta o modificación directa sobre datos pertenecientes a otros módulos.
+  * *Claves, tiempos de vida y reglas de Redis: ver [`deploy/redis/README.md`](./deploy/redis/README.md)*.
+
 
 **Seguridad (autenticación JWT):**
   * Todas las rutas `/api/v1` exigen `Authorization: Bearer <JWT>` emitido por M1 (`src/middleware/autenticacion.ts`). `/health/live`, `/health/ready` y `/docs` no exigen token.
@@ -72,35 +75,63 @@ El Módulo 4 (Ubicación y Disponibilidad) es responsable de gestionar y determi
   * El CI corre el lint (`npm run lint`, con [Oxlint](https://oxc.rs)), la compilación y los tests con un mínimo de 60% de cobertura en cada PR. Se usa Oxlint y no ESLint porque `typescript-eslint` todavía no es compatible con TypeScript 7, la versión del proyecto.
   * La carpeta `dist/` (el JavaScript que genera `npm run build`) **no se sube al repositorio** y está en `.gitignore`: se genera en cada compilación, dentro de la imagen de Docker y en el CI. Subirla duplicaría el código, generaría conflictos en cada PR y podría quedar desactualizada respecto de `src/`.
 
+
 # 4. Contrato de API (OpenAPI Specs)
 
-Acordado en conjunto entre Grupo 14 y Grupo 3
+Acordado en conjunto entre Grupo 14 y Grupo 3. Especificación completa en [`contracts/openapi.yml`](./contracts/openapi.yml) y documentación interactiva en `/docs`.
 
 ## Endpoints Principales
 
-1.`POST /api/v1/ubicaciones`
-* Propósito: registrar/actualizar la posición y timestamp del conductor (RF-4.1).
-* Body: `conductor_id` (UUID/Text), `latitud` (Float), `longitud` (Float), `timestamp_ubicacion` (ISO 8601 UTC).
+1. `PUT /api/v1/conductores/{conductor_id}/ubicacion`
+   * Propósito: registrar o actualizar la ubicación vigente del conductor enviada por M3 (RF-4.1, RF-4.3).
+   * Body: `latitud` (-90..90), `longitud` (-180..180), `timestamp_ubicacion` (ISO 8601 UTC).
+   * Comportamiento: aplica TTL de 30 segundos en Redis, rechaza ubicaciones atrasadas o en conflicto (`409`) y responde `201` al crear o `200` al reemplazar.
 
-2.`GET /api/v1/conductores/cercanos`
-* Propósito: obtener listado de conductores disponibles y habilitados cercanos a una posición (RF-4.2).
-* Query Params: `origen_latitud`, `origen_longitud`, `tipo_vehiculo` (`AUTO` / `MOTO`), `radio_km`.
 
-3.`POST /api/v1/conductores/{conductor_id}/reserva`
-* Propósito: realizar reserva temporal (`Reservado` / `Liberado`) de un conductor para evitar asignaciones concurrentes (RF-4.4).
-* Body: `estado_temporal`, `solicitud_id`.
+2. `PUT /api/v1/conductores/{conductor_id}/estado-operativo`
+   * Propósito: actualizar el estado operativo vigente del conductor informado por M3 (RF-4.4).
+   * Body: `connected` (Boolean), `available` (Boolean) y opcionales `event_id` (UUID) y `timestamp_evento` (ISO 8601 UTC).
+   * Comportamiento: si `connected` es `false`, almacena `available=false`; soporta idempotencia por `event_id` (`422` si se reutiliza con otro cuerpo) y control de orden (`409`).
 
-4.`GET /api/v1/rutas/estimacion`
-* Propósito: calcular distancia estimada (`km`) y tiempo estimado (`minutos`) entre origen y destino (RF-4.6).
-* Query Params: `origen_latitud`, `origen_longitud`, `destino_latitud`, `destino_longitud`.
-* Response: `distancia_estimada_km` (Float), `eta_minutos` (Integer).
 
-# Respuestas HTTP Standard
-* `200 OK` / `201 Created`: operación procesada exitosamente.
-* `400 Bad Request`: error en tipos de datos o coordenadas/radio fuera de rango.
-* `404 Not Found`: conductor inexistente o ubicación caducada (TTL).
-* `409 Conflict`: intento de reserva sobre un conductor bloqueado simultáneamente por otra oferta.
-* `500 Internal Server Error`: fallo de base de datos o indisponibilidad del servicio de mapas.
+3. `GET /api/v1/conductores/cercanos`
+   * Propósito: obtener listado de conductores disponibles, habilitados en M3 y sin reserva activa próximos a un origen (RF-4.2).
+   * Query Params: `origen_latitud`, `origen_longitud`, `tipo_vehiculo` (`AUTO` / `MOTO`) y opcional `limite` (1..100, por defecto 20).
+   * Comportamiento: aplica búsqueda progresiva interna (`5 -> 6.5 -> 8 -> 9.5 km`), no expone coordenadas exactas del conductor y responde con `Cache-Control: no-store`.
+
+
+4. `POST /api/v1/conductores/{conductor_id}/reserva`
+   * Propósito: crear o liberar de forma atómica la reserva temporal de un conductor para una solicitud de M5 (RF-4.4).
+   * Headers: `Idempotency-Key` obligatorio (1..255 caracteres, ventana de 3 horas).
+   * Body: `estado_temporal` (`RESERVADO` / `LIBERADO`), `solicitud_id`.
+   * Comportamiento: TTL de 10 minutos para reservas activas, ciclo único por combinación `(conductor_id, solicitud_id)` y respuestas `201` al crear o `200` al liberar/reintentar.
+
+
+5. `GET /api/v1/rutas/estimacion`
+   * Propósito: calcular distancia estimada (`km`) y tiempo estimado (`minutos`) entre origen y destino (RF-4.6).
+   * Query Params: `origen_latitud`, `origen_longitud`, `destino_latitud`, `destino_longitud` y opcional `tipo_vehiculo` (`AUTO` / `MOTO`).
+   * Response: `distancia_estimada_km`, `eta_minutos`, `calculado_en`, `fuente` (`proveedor_mapa` o `estimacion_local`).
+
+
+6. `POST /api/v1/geocodificaciones`
+   * Propósito: resolver una dirección física en coordenadas geográficas (RF-4.5).
+   * Body: `direccion` (1..300 caracteres), `pais` (ISO 3166-1 alfa-2, ej. `AR`) y opcional `localidad` (hasta 120 caracteres).
+
+
+7. `GET /health/live` y `GET /health/ready`
+   * Propósito: comprobación de liveness (`UP`) y readiness (`READY`, validando conexión a Redis). No exigen JWT.
+
+
+## Respuestas HTTP Estándar
+Todas las respuestas incluyen el header de correlación `X-Request-Id` y los errores siguen el formato RFC 7807 (`application/problem+json`):
+* `200 OK` / `201 Created`: operación procesada o recurso creado exitosamente.
+* `400 Bad Request`: error de validación en body, parámetros o headers obligatorios.
+* `401 Unauthorized` / `403 Forbidden`: token JWT faltante, inválido o sin permisos.
+* `404 Not Found`: recurso o reserva inexistente.
+* `409 Conflict`: ubicación atrasada, evento fuera de orden, conductor ya reservado o solicitud ya cerrada.
+* `422 Unprocessable Entity`: `Idempotency-Key` o `event_id` reutilizados con un cuerpo distinto.
+* `500 Internal Server Error`: error inesperado en M4.
+* `503 Service Unavailable`: instancia no lista o dependencia externa (como M3) no disponible.
 
 
 ## Despliegue en AWS EC2
@@ -116,10 +147,9 @@ GitHub Secrets. Necesita `AWS_DEPLOY_SSH_KEY` y
 `AWS_DEPLOY_ROLE_ARN`, `AWS_DEPLOY_REGION`, `AWS_DEPLOY_EC2_ENDPOINT` y
 `AWS_DEPLOY_EC2_PRIVATE_IP`.
 
-El despliegue actualiza solo la API. Conserva la base y Redis del ambiente,
-y restaura la versión anterior de la API si falla la comprobación de salud.
-Las migraciones nuevas de una base existente se deben aplicar por separado;
-Compose aplica los archivos de inicialización al crear una base vacía.
+El despliegue actualiza solo la API. Conserva Redis del ambiente y restaura 
+la versión anterior de la API si falla la comprobación de salud (`/health/ready`).
+
 
 ## Observabilidad
 

@@ -1,21 +1,27 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import request from 'supertest';
 
-//Mock de redis
-const { redisMock } = vi.hoisted(() => ({
-    redisMock: {
-        hset: vi.fn(),
-        geoadd: vi.fn(),
-        set: vi.fn(),
-        sadd: vi.fn(),
-        srem: vi.fn(),
-        geosearch: vi.fn(),
-        exists: vi.fn(),
-        sismember: vi.fn(),
-        get: vi.fn(),
-        del: vi.fn(),
-    }
-}));
+// Mock de redis y configuración de M3 (se definen ANTES de importar la app, que los lee al cargarse)
+const { redisMock, txMock, pipeMock } = vi.hoisted(() => {
+    process.env.M3_BASE_URL = 'http://m3.test';
+
+    // Transacción de Redis (multi): hset, expire y geoadd se encadenan y se confirman con exec
+    const txMock = { hset: vi.fn(), expire: vi.fn(), geoadd: vi.fn(), exec: vi.fn() };
+    // Pipeline de Redis: varias consultas en un solo viaje
+    const pipeMock = { exists: vi.fn(), hgetall: vi.fn(), exec: vi.fn() };
+
+    return {
+        txMock,
+        pipeMock,
+        redisMock: {
+            hgetall: vi.fn(),
+            multi: vi.fn(),
+            pipeline: vi.fn(),
+            geosearch: vi.fn(),
+            zrem: vi.fn(),
+        }
+    };
+});
 
 vi.mock('ioredis', () => ({
     Redis: vi.fn(function () {
@@ -24,543 +30,186 @@ vi.mock('ioredis', () => ({
 }));
 //-----
 
-//Mock de la base de datos
-const { poolMock } = vi.hoisted(() => ({
-    poolMock: {
-        query: vi.fn()
-    }
-}));
-
-vi.mock('pg', () => ({
-    Pool: vi.fn(function () {
-        return poolMock;
-    })
-}));
-//-----
- 
 import { app } from '../src/index.js';
+
+const fetchM3 = vi.fn();
 
 beforeEach(() => {
     vi.resetAllMocks();
+
+    // Valores por defecto: no había ubicación previa y la transacción sale bien
+    redisMock.hgetall.mockResolvedValue({});
+    redisMock.multi.mockReturnValue(txMock);
+    txMock.hset.mockReturnValue(txMock);
+    txMock.expire.mockReturnValue(txMock);
+    txMock.geoadd.mockReturnValue(txMock);
+    txMock.exec.mockResolvedValue([[null, 1], [null, 1], [null, 1]]);
+    redisMock.pipeline.mockReturnValue(pipeMock);
+
+    vi.stubGlobal('fetch', fetchM3);
+});
+
+afterEach(() => {
+    vi.unstubAllGlobals();
 });
 
 describe('PUT/api/v1/conductores/:conductor_id/ubicacion', () => {
-    it('guarda la ubicación del conductor', async () => {
-        const conductorId = '00000000-0000-0000-0000-000000000000';
+    const conductorId = '00000000-0000-0000-0000-000000000000';
+    const ruta = `/api/v1/conductores/${conductorId}/ubicacion`;
+    const claveUbicacion = `conductor:${conductorId}:ubicacion`;
 
-        const datos = {
-            latitud: -27.451,
-            longitud: -58.986,
-            timestamp_ubicacion: '2026-11-08T10:00:00'
-        };
+    // Datos válidos: el timestamp es obligatorio y debe traer zona horaria (Z o +/-hh:mm)
+    const datos = {
+        latitud: -27.451,
+        longitud: -58.986,
+        timestamp_ubicacion: '2026-11-08T10:00:00Z'
+    };
+    // La app guarda y devuelve el timestamp normalizado (con milisegundos)
+    const timestampNormalizado = '2026-11-08T10:00:00.000Z';
 
-        //ACT
-        const respuesta = await request(app)
-            .put(`/api/v1/conductores/${conductorId}/ubicacion`)
-            .send(datos);
-        //------
+    it('guarda la ubicación de un conductor nuevo y responde 201', async () => {
+        const respuesta = await request(app).put(ruta).send(datos);
 
-        expect(respuesta.status).toBe(200);
-
+        expect(respuesta.status).toBe(201);
         expect(respuesta.body.conductor_id).toBe(conductorId);
-        expect(respuesta.body.timestamp_ubicacion).toBe(datos.timestamp_ubicacion);
+        expect(respuesta.body.timestamp_ubicacion).toBe(timestampNormalizado);
         expect(respuesta.body.vigente).toBe(true);
+        expect(Number.isNaN(Date.parse(respuesta.body.recibida_en))).toBe(false);
+        expect(Number.isNaN(Date.parse(respuesta.body.expira_en))).toBe(false);
 
-        //not.toBeNaN porque crea 2 timestamp, entonces las variables si no 
-        //estan vacias es porque se les asignó las generaciones
-        expect(respuesta.body.recibida_en).not.toBeNaN();
-        expect(respuesta.body.expira_en).not.toBeNaN();
-
-        expect(redisMock.hset).toHaveBeenCalledWith(
-            `conductor:${conductorId}:ubicacion`,
-            {
-                latitud: String(datos.latitud),
-                longitud: String(datos.longitud),
-                timestamp_ubicacion: datos.timestamp_ubicacion
-            }
-        );
-
-        expect(redisMock.geoadd).toHaveBeenCalledWith(
-            'conductores_geo',
-            datos.longitud,
-            datos.latitud,
-            conductorId
-        );
-
-        expect(redisMock.set).toHaveBeenCalledWith(
-            `conductor:${conductorId}:activo`,
-            '1',
-            'EX',
-            expect.any(Number)
-        );
+        // Los 3 pasos se guardan juntos en una sola transacción
+        expect(txMock.hset).toHaveBeenCalledWith(claveUbicacion, {
+            latitud: String(datos.latitud),
+            longitud: String(datos.longitud),
+            timestamp_ubicacion: timestampNormalizado,
+            recibida_en: expect.any(String)
+        });
+        expect(txMock.expire).toHaveBeenCalledWith(claveUbicacion, expect.any(Number));
+        expect(txMock.geoadd).toHaveBeenCalledWith('conductores_geo', datos.longitud, datos.latitud, conductorId);
+        expect(txMock.exec).toHaveBeenCalledTimes(1);
     });
 
-    it('guarda con la hora actual("no se provee timestap")', async () => {
-        const conductorId = '00000000-0000-0000-0000-000000000000';
+    it('actualiza la ubicación de un conductor que ya tenía una y responde 200', async () => {
+        redisMock.hgetall.mockResolvedValue({
+            latitud: '-27.4',
+            longitud: '-58.9',
+            timestamp_ubicacion: '2026-11-08T09:59:55.000Z'
+        });
 
-        const datos = {
-            latitud: -27.451,
-            longitud: -58.986,
-        };
-
-        // ACT
-        const respuesta = await request(app)
-            .put(`/api/v1/conductores/${conductorId}/ubicacion`)
-            .send(datos);
-        //------
+        const respuesta = await request(app).put(ruta).send(datos);
 
         expect(respuesta.status).toBe(200);
-
-        expect(respuesta.body.vigente).toBe(true);
-        expect(respuesta.body.timestamp_ubicacion).not.toBeNaN();
-
-        expect(redisMock.hset).toHaveBeenCalledWith(
-            `conductor:${conductorId}:ubicacion`,
-            expect.objectContaining({timestamp_ubicacion: expect.stringMatching(/\S/)
-            })
-        );
+        expect(respuesta.body.timestamp_ubicacion).toBe(timestampNormalizado);
     });
 
-    it('devuelve 500 si falla HSET', async () => {
-        const conductorId = '00000000-0000-0000-0000-000000000000';
+    it('devuelve 400 si no se envía timestamp_ubicacion', async () => {
+        const respuesta = await request(app).put(ruta).send({ latitud: datos.latitud, longitud: datos.longitud });
 
-        const datos = {
-            latitud: -27.451,
-            longitud: -58.986,
-            timestamp_ubicacion: '2026-11-08T10:00:00'
-        };
+        expect(respuesta.status).toBe(400);
+        expect(respuesta.body.detail).toContain('timestamp_ubicacion es obligatorio');
+        expect(redisMock.multi).not.toHaveBeenCalled();
+    });
 
-        redisMock.hset.mockRejectedValueOnce(undefined);
+    it('devuelve 400 si el timestamp no trae zona horaria', async () => {
+        const respuesta = await request(app).put(ruta).send({ ...datos, timestamp_ubicacion: '2026-11-08T10:00:00' });
 
-        // ACT
-        const respuesta = await request(app)
-            .put(`/api/v1/conductores/${conductorId}/ubicacion`)
-            .send(datos);
-        //------
+        expect(respuesta.status).toBe(400);
+        expect(redisMock.multi).not.toHaveBeenCalled();
+    });
 
+    it('devuelve 409 si llega una ubicación más vieja que la guardada', async () => {
+        redisMock.hgetall.mockResolvedValue({
+            latitud: '-27.4',
+            longitud: '-58.9',
+            timestamp_ubicacion: '2026-11-08T10:00:05.000Z'
+        });
+
+        const respuesta = await request(app).put(ruta).send(datos);
+
+        expect(respuesta.status).toBe(409);
+        expect(respuesta.body.code).toBe('UBICACION_ATRASADA');
+        expect(redisMock.multi).not.toHaveBeenCalled();
+    });
+
+    it('devuelve 409 si llega el mismo timestamp con coordenadas distintas', async () => {
+        redisMock.hgetall.mockResolvedValue({
+            latitud: '-27.4',
+            longitud: '-58.9',
+            timestamp_ubicacion: timestampNormalizado
+        });
+
+        const respuesta = await request(app).put(ruta).send(datos);
+
+        expect(respuesta.status).toBe(409);
+        expect(respuesta.body.code).toBe('UBICACION_CONFLICTO');
+        expect(redisMock.multi).not.toHaveBeenCalled();
+    });
+
+    // Los 3 errores 500 comparten el mismo formato RFC 7807 (Problem Details), sin detalles internos
+    function esperarError500(respuesta: request.Response) {
         expect(respuesta.status).toBe(500);
-
-        // Formato de error RFC 7807 (Problem Details), sin detalles internos
         expect(respuesta.headers['content-type']).toContain('application/problem+json');
         expect(respuesta.body).toMatchObject({
             status: 500,
             title: 'Error interno',
             detail: 'No se pudo actualizar la ubicación.'
         });
+    }
 
-        expect(redisMock.hset).toHaveBeenCalledTimes(1);
-        expect(redisMock.geoadd).not.toHaveBeenCalled();
-        expect(redisMock.set).not.toHaveBeenCalled();
+    it('devuelve 500 si falla la lectura de la ubicación anterior (HGETALL)', async () => {
+        redisMock.hgetall.mockRejectedValue(new Error('redis caído'));
+
+        const respuesta = await request(app).put(ruta).send(datos);
+
+        esperarError500(respuesta);
+        expect(redisMock.multi).not.toHaveBeenCalled();
     });
 
-    it('devuelve 500 si falla GEOADD', async () => {
-        const conductorId = '00000000-0000-0000-0000-000000000000';
+    it('devuelve 500 si falla la transacción completa (EXEC)', async () => {
+        txMock.exec.mockRejectedValue(new Error('redis caído'));
 
-        const datos = {
-            latitud: -27.451,
-            longitud: -58.986,
-            timestamp_ubicacion: '2026-11-08T10:00:00'
-        };
+        const respuesta = await request(app).put(ruta).send(datos);
 
-        redisMock.geoadd.mockRejectedValueOnce(undefined);
-
-        // ACT
-        const respuesta = await request(app)
-            .put(`/api/v1/conductores/${conductorId}/ubicacion`)
-            .send(datos);
-        //------
-
-        expect(respuesta.status).toBe(500);
-
-        // Formato de error RFC 7807 (Problem Details), sin detalles internos
-        expect(respuesta.headers['content-type']).toContain('application/problem+json');
-        expect(respuesta.body).toMatchObject({
-            status: 500,
-            title: 'Error interno',
-            detail: 'No se pudo actualizar la ubicación.'
-        });
-
-        expect(redisMock.hset).toHaveBeenCalledTimes(1);
-        expect(redisMock.geoadd).toHaveBeenCalledTimes(1);
-        expect(redisMock.set).not.toHaveBeenCalled();
+        esperarError500(respuesta);
     });
 
-    it('devuelve 500 si falla SET', async () => {
-        const conductorId = '00000000-0000-0000-0000-000000000000';
+    it('devuelve 500 si un comando dentro de la transacción devuelve error', async () => {
+        // Redis responde [error, resultado] por cada comando: el segundo (EXPIRE) falló
+        txMock.exec.mockResolvedValue([[null, 1], [new Error('falló EXPIRE'), null], [null, 1]]);
 
-        const datos = {
-            latitud: -27.451,
-            longitud: -58.986,
-            timestamp_ubicacion: '2026-11-08T10:00:00'
-        };
+        const respuesta = await request(app).put(ruta).send(datos);
 
-        redisMock.set.mockRejectedValueOnce(undefined);
-
-        // ACT
-        const respuesta = await request(app)
-            .put(`/api/v1/conductores/${conductorId}/ubicacion`)
-            .send(datos);
-        //------
-
-        expect(respuesta.status).toBe(500);
-
-        // Formato de error RFC 7807 (Problem Details), sin detalles internos
-        expect(respuesta.headers['content-type']).toContain('application/problem+json');
-        expect(respuesta.body).toMatchObject({
-            status: 500,
-            title: 'Error interno',
-            detail: 'No se pudo actualizar la ubicación.'
-        });
-
-        expect(redisMock.hset).toHaveBeenCalledTimes(1);
-        expect(redisMock.geoadd).toHaveBeenCalledTimes(1);
-        expect(redisMock.set).toHaveBeenCalledTimes(1);
-    });
-
-});
-
-describe('PUT/api/v1/conductores/:conductor_id/estado-operativo', () => {
-    it('agrega conductor(conectado y disponible)', async () => {
-        const conductorId = '00000000-0000-0000-0000-000000000000';
-
-        const datos = {
-            event_id: 'evento-001',
-            connected: true,
-            available: true
-        };
-
-        poolMock.query.mockResolvedValue({
-            rows: [
-            { tipo_vehiculo: 'MOTO' }
-            ]
-        });
-
-        // ACT
-        const respuesta = await request(app)
-            .put(`/api/v1/conductores/${conductorId}/estado-operativo`)
-            .send(datos);
-        //------
-
-        expect(respuesta.status).toBe(200);
-
-        expect(respuesta.body.conductor_id).toBe(conductorId);
-        expect(respuesta.body.event_id).toBe('evento-001');
-        expect(respuesta.body.connected).toBe(true);
-        expect(respuesta.body.available).toBe(true);
-
-        expect(poolMock.query).toHaveBeenCalledWith(
-            "SELECT tipo_vehiculo FROM m4.conductor WHERE id = $1",
-            [conductorId]
-        );
-   
-        expect(redisMock.sadd).toHaveBeenCalledWith(
-            'conductores:disponibles:MOTO',
-            conductorId
-        );
-
-        expect(redisMock.srem).not.toHaveBeenCalled();
-    });
-
-    it('procesa la solicitud sin parametros', async () => {
-        const conductorId = '00000000-0000-0000-0000-000000000000';
-
-        poolMock.query.mockResolvedValue({
-            rows: [{ tipo_vehiculo: 'MOTO' }]
-        });
-
-        // ACT
-        const respuesta = await request(app)
-            .put(`/api/v1/conductores/${conductorId}/estado-operativo`)
-            .send({});
-        //------
-        
-        expect(respuesta.status).toBe(200);
-
-        expect(respuesta.body.conductor_id).toBe(conductorId);
-        expect(respuesta.body.event_id).toBe('');
-        expect(respuesta.body.connected).toBe(false);
-        expect(respuesta.body.available).toBe(false);
-        expect(respuesta.body.recibido_en.length).toBeGreaterThan(0);
-
-        expect(poolMock.query).toHaveBeenCalledWith(
-            'SELECT tipo_vehiculo FROM m4.conductor WHERE id = $1',
-            [conductorId]
-        );  
-
-        expect(redisMock.srem).toHaveBeenCalledWith(
-            'conductores:disponibles:MOTO',
-            conductorId
-        );
-
-        expect(redisMock.sadd).not.toHaveBeenCalled();
-    });
-
-    it('retira conductor(conectado y no disponible)', async () => {
-        const conductorId = '00000000-0000-0000-0000-000000000000';
-
-        const datos = {
-            event_id: 'evento-001',
-            connected: true,
-            available: false
-        };
-
-        poolMock.query.mockResolvedValue({
-            rows: [
-            { tipo_vehiculo: 'MOTO' }
-            ]
-        });
-
-        // ACT
-        const respuesta = await request(app)
-            .put(`/api/v1/conductores/${conductorId}/estado-operativo`)
-            .send(datos);
-        //-----
-
-        expect(respuesta.status).toBe(200);
-
-        expect(respuesta.body.conductor_id).toBe(conductorId);
-        expect(respuesta.body.event_id).toBe('evento-001');
-        expect(respuesta.body.connected).toBe(true);
-        expect(respuesta.body.available).toBe(false);
-
-        expect(poolMock.query).toHaveBeenCalledWith(
-            "SELECT tipo_vehiculo FROM m4.conductor WHERE id = $1",
-            [conductorId]
-        );
-
-        expect(redisMock.sadd).not.toHaveBeenCalled();
-
-        expect(redisMock.srem).toHaveBeenCalledWith(
-            'conductores:disponibles:MOTO',
-            conductorId
-        );
-    });
-
-    it('retira conductor(no conectado)', async () => {
-        const conductorId = '00000000-0000-0000-0000-000000000000';
-
-        const datos = {
-            event_id: 'evento-001',
-            connected: false,
-            available: true
-        };
-
-        poolMock.query.mockResolvedValue({
-            rows: [
-            { tipo_vehiculo: 'MOTO' }
-            ]
-        });
-
-        // ACT
-        const respuesta = await request(app)
-            .put(`/api/v1/conductores/${conductorId}/estado-operativo`)
-            .send(datos);
-        //-----
-        
-        expect(respuesta.status).toBe(200);
-
-        expect(respuesta.body.conductor_id).toBe(conductorId);
-        expect(respuesta.body.event_id).toBe('evento-001');
-        expect(respuesta.body.connected).toBe(false);
-        expect(respuesta.body.available).toBe(false);
-
-        expect(poolMock.query).toHaveBeenCalledWith(
-            "SELECT tipo_vehiculo FROM m4.conductor WHERE id = $1",
-            [conductorId]
-        );
-
-        expect(redisMock.sadd).not.toHaveBeenCalled();
-
-        expect(redisMock.srem).toHaveBeenCalledWith(
-            'conductores:disponibles:MOTO',
-            conductorId
-        );
-    });
-
-    it('utiliza AUTO(querySQL devuelve[])', async () => {
-        const conductorId = '00000000-0000-0000-0000-000000000000';
-
-        const datos = {
-            event_id: 'evento-001',
-            connected: true,
-            available: true
-        };
-
-        poolMock.query.mockResolvedValue({
-            rows: []
-        });
-
-        // ACT
-        const respuesta = await request(app)
-            .put(`/api/v1/conductores/${conductorId}/estado-operativo`)
-            .send(datos);
-        //-----
-
-        expect(respuesta.status).toBe(200);
-
-        expect(respuesta.body.conductor_id).toBe(conductorId);
-        expect(respuesta.body.event_id).toBe('evento-001');
-        expect(respuesta.body.connected).toBe(true);
-        expect(respuesta.body.available).toBe(true);
-
-        expect(poolMock.query).toHaveBeenCalledWith(
-            "SELECT tipo_vehiculo FROM m4.conductor WHERE id = $1",
-            [conductorId]
-        );
-
-        expect(redisMock.sadd).toHaveBeenCalledWith(
-            'conductores:disponibles:AUTO',
-            conductorId);
-
-        expect(redisMock.srem).not.toHaveBeenCalled();
-    });
-
-    it('captura error(SQL falla)', async () => {
-        const conductorId = '00000000-0000-0000-0000-000000000000';
-
-        const datos = {
-            event_id: 'evento-001',
-            connected: true,
-            available: true
-        };
-
-        poolMock.query.mockRejectedValue(undefined);
-
-        // ACT
-        const respuesta = await request(app)
-            .put(`/api/v1/conductores/${conductorId}/estado-operativo`)
-            .send(datos);
-        //-----
-
-        expect(respuesta.status).toBe(500);
-
-        // Formato de error RFC 7807 (Problem Details), sin detalles internos
-        expect(respuesta.headers['content-type']).toContain('application/problem+json');
-        expect(respuesta.body).toMatchObject({
-            status: 500,
-            title: 'Error interno',
-            detail: 'No se pudo actualizar el estado operativo.'
-        });
-
-        expect(poolMock.query).toHaveBeenCalledWith(
-            "SELECT tipo_vehiculo FROM m4.conductor WHERE id = $1",
-            [conductorId]
-        );
-
-        expect(redisMock.sadd).not.toHaveBeenCalled();
-        expect(redisMock.srem).not.toHaveBeenCalled();
-    });
-
-    it('captura error(Redis falla)', async () => {
-        const conductorId = '00000000-0000-0000-0000-000000000000';
-
-        const datos = {
-            event_id: 'evento-001',
-            connected: true,
-            available: true
-        };
-
-        poolMock.query.mockResolvedValue({
-            rows: [
-            { tipo_vehiculo: 'MOTO' }
-            ]
-        });
-
-        redisMock.sadd.mockRejectedValue(undefined);
-
-        // ACT
-        const respuesta = await request(app)
-            .put(`/api/v1/conductores/${conductorId}/estado-operativo`)
-            .send(datos);
-        //-----
-
-        expect(respuesta.status).toBe(500);
-
-        // Formato de error RFC 7807 (Problem Details), sin detalles internos
-        expect(respuesta.headers['content-type']).toContain('application/problem+json');
-        expect(respuesta.body).toMatchObject({
-            status: 500,
-            title: 'Error interno',
-            detail: 'No se pudo actualizar el estado operativo.'
-        });
-
-        expect(poolMock.query).toHaveBeenCalledWith(
-            "SELECT tipo_vehiculo FROM m4.conductor WHERE id = $1",
-            [conductorId]
-        );
-
-        expect(redisMock.sadd).toHaveBeenCalledWith(
-            'conductores:disponibles:MOTO',
-            conductorId
-        );
-
-        expect(redisMock.srem).not.toHaveBeenCalled();
+        esperarError500(respuesta);
     });
 });
 
-describe('GET/api/v1/rutas/estimacion', () => {
-    it('crea calculado_en', async () => {
-        // ACT
-        const respuesta = await request(app)
-            .get('/api/v1/rutas/estimacion');
-        //----
-
-        expect(respuesta.status).toBe(200);
-        //que no tenga 0 caracteres
-        expect(respuesta.body.calculado_en.length).toBeGreaterThan(1);
-
-        expect(respuesta.body.distancia_estimada_km).toBe(6.8);
-        expect(respuesta.body.eta_minutos).toBe(18);
-        expect(respuesta.body.fuente).toBe('estimacion_local');
-
-        expect(Date.parse(respuesta.body.calculado_en)).not.toBeNaN();
-    });
-});
-
-describe('POST/api/v1/geocodificaciones', () => {
-    it('rellena etiqueta con datos', async () => {
-        const datos = {
-            direccion: 'Av. 9 de Julio 100',
-            localidad: 'Resistencia',
-            pais: 'Argentina'
-        };
-
-        // ACT
-        const respuesta = await request(app)
-            .post('/api/v1/geocodificaciones')
-            .send(datos);
-        //-----
-
-        // La geocodificación simulada devuelve coordenadas de Resistencia
-        expect(respuesta.status).toBe(200);
-        expect(respuesta.body.coincidencias[0]).toEqual({
-            latitud: -27.4511,
-            longitud: -58.9867,
-            etiqueta: 'Av. 9 de Julio 100, Resistencia, Argentina',
-            confianza: 0.95
-        });
-    });
-
-    it('Utiliza valores predefinidos(no se le pasan datos)', async () => {
-        const datos = {};
-
-        // ACT
-        const respuesta = await request(app)
-            .post('/api/v1/geocodificaciones')
-            .send(datos);
-        //------
-        
-        expect(respuesta.status).toBe(200);
-        
-        //La etiqueta siempre crea las ","; la localidad por defecto es Resistencia
-        expect(respuesta.body.coincidencias[0].etiqueta).toBe(
-            ', Resistencia, '
-        );
-    });
-});
+// Los tests de PUT estado-operativo están en tests/estado-operativo.test.ts
+// Los tests de Estimaciones y Geodecodificación están en tests/mapas.test.ts y ors-externo.test.ts
 
 describe('GET/api/v1/conductores/cercanos', () => {
-    it('devuelve conductores activos, disponibles y sin reserva', async () => {
+    const consulta = {
+        origen_latitud: '-27.451',
+        origen_longitud: '-58.986',
+        tipo_vehiculo: 'AUTO'
+    };
+
+    // Respuesta de M3 para un conductor habilitado con un vehículo activo del tipo pedido
+    function conductorHabilitado(id: string) {
+        return {
+            id,
+            habilitacion: 'APROBADA',
+            id_vehiculo_activo: `veh-${id}`,
+            vehiculos: [{ id: `veh-${id}`, tipo: 'AUTO', habilitacion: 'APROBADA' }]
+        };
+    }
+
+    // Estado de un conductor en el pipeline de Redis: [ubicación vigente, estado, reserva]
+    const libre = [[null, 1], [null, { connected: 'true', available: 'true' }], [null, 0]];
+    const ubicacionVencida = [[null, 0], [null, {}], [null, 0]];
+    const reservado = [[null, 1], [null, { connected: 'true', available: 'true' }], [null, 1]];
+    const noDisponible = [[null, 1], [null, { connected: 'true', available: 'false' }], [null, 0]];
+
+    it('devuelve solo conductores con ubicación vigente, conectados, disponibles, sin reserva y válidos en M3', async () => {
         redisMock.geosearch.mockResolvedValue([
             ['id1', '1.23'],
             ['id2', '2.50'],
@@ -568,75 +217,73 @@ describe('GET/api/v1/conductores/cercanos', () => {
             ['id4', '4.00']
         ]);
 
-        redisMock.exists
-            .mockResolvedValueOnce(1) 
-            .mockResolvedValueOnce(0)
+        pipeMock.exec.mockResolvedValue([
+            ...libre,            // id1: pasa
+            ...ubicacionVencida, // id2: ubicación vencida
+            ...reservado,        // id3: ya reservado
+            ...noDisponible      // id4: no disponible
+        ]);
 
-            .mockResolvedValueOnce(0) 
-            .mockResolvedValueOnce(0) 
-
-            .mockResolvedValueOnce(1) 
-            .mockResolvedValueOnce(0) 
-
-            .mockResolvedValueOnce(1) 
-            .mockResolvedValueOnce(1)
-
-        redisMock.sismember
-            .mockResolvedValueOnce(1) 
-            .mockResolvedValueOnce(1) 
-            .mockResolvedValueOnce(0) 
-            .mockResolvedValueOnce(1)
+        fetchM3.mockImplementation(async (url: string) => {
+            const id = decodeURIComponent(url.split('/').pop() as string);
+            return { ok: true, status: 200, json: async () => conductorHabilitado(id) };
+        });
 
         // ACT
-        const respuesta = await request(app)
-            .get('/api/v1/conductores/cercanos')
-            .query({
-                origen_latitud: '-27.451',
-                origen_longitud: '-58.986',
-                tipo_vehiculo: 'AUTO',
-                radio_km: '5'
-            });
+        const respuesta = await request(app).get('/api/v1/conductores/cercanos').query(consulta);
         //-----
 
         expect(respuesta.status).toBe(200);
-        expect(respuesta.body.conductores).toHaveLength(1);
-
-        expect(respuesta.body.conductores[0]).toEqual({
-            conductor_id: 'id1',
-            distancia_origen_km: 1.23,
-            eta_retiro_minutos: 4,
-            tipo_vehiculo: 'AUTO'
-        });
-
+        expect(respuesta.body.conductores).toEqual([
+            {
+                conductor_id: 'id1',
+                distancia_origen_km: 1.23,
+                eta_retiro_minutos: 4,
+                tipo_vehiculo: 'AUTO'
+            }
+        ]);
         expect(respuesta.body.radio_aplicado_km).toBe(5);
         expect(respuesta.body.generado_en.length).toBeGreaterThan(0);
+
+        // Solo se consulta a M3 por el único conductor que pasó el filtro de Redis
+        expect(fetchM3).toHaveBeenCalledTimes(1);
+        // El conductor con ubicación vencida se limpia del índice geoespacial
+        expect(redisMock.zrem).toHaveBeenCalledWith('conductores_geo', 'id2');
     });
 
-
-    it('aplica el radio predeterminado de 5 km', async () => {
+    it('amplía el radio de 5 km hasta 9.5 km si no encuentra a nadie', async () => {
         redisMock.geosearch.mockResolvedValue([]);
 
         // ACT
-        const respuesta = await request(app)
-            .get('/api/v1/conductores/cercanos')
-            .query({
-                origen_latitud: '-27.451',
-                origen_longitud: '-58.986',
-                tipo_vehiculo: 'AUTO'
-            });
+        const respuesta = await request(app).get('/api/v1/conductores/cercanos').query(consulta);
         //-----
 
         expect(respuesta.status).toBe(200);
-
         expect(respuesta.body.conductores).toEqual([]);
-        expect(respuesta.body.radio_aplicado_km).toBe(5);
+        expect(respuesta.body.radio_aplicado_km).toBe(9.5);
 
-        expect(redisMock.geosearch).toHaveBeenCalledWith(
+        // Empieza en 5 km y sube: 5 -> 6.5 -> 8 -> 9.5
+        expect(redisMock.geosearch).toHaveBeenCalledTimes(4);
+        expect(redisMock.geosearch).toHaveBeenNthCalledWith(
+            1,
             'conductores_geo',
             'FROMLONLAT', -58.986, -27.451,
             'BYRADIUS', 5, 'km',
             'ASC', 'WITHDIST'
         );
+        const radios = redisMock.geosearch.mock.calls.map(llamada => llamada[5]);
+        expect(radios).toEqual([5, 6.5, 8, 9.5]);
+    });
+
+    it('devuelve 503 si M3 no responde', async () => {
+        redisMock.geosearch.mockResolvedValue([['id1', '1.23']]);
+        pipeMock.exec.mockResolvedValue([...libre]);
+        fetchM3.mockRejectedValue(new Error('sin conexión con M3'));
+
+        const respuesta = await request(app).get('/api/v1/conductores/cercanos').query(consulta);
+
+        expect(respuesta.status).toBe(503);
+        expect(respuesta.body.code).toBe('M3_UNAVAILABLE');
     });
 
     it('devuelve 400 si faltan los parámetros obligatorios', async () => {
@@ -661,31 +308,18 @@ describe('GET/api/v1/conductores/cercanos', () => {
         redisMock.geosearch.mockResolvedValue([]);
 
         // ACT
-        const respuesta = await request(app)
-            .get('/api/v1/conductores/cercanos')
-            .query({
-                origen_latitud: '-27.451',
-                origen_longitud: '-58.986',
-                tipo_vehiculo: 'AUTO'
-            });
+        const respuesta = await request(app).get('/api/v1/conductores/cercanos').query(consulta);
         //-----
 
         expect(respuesta.status).toBe(200);
         expect(respuesta.body.conductores).toEqual([]);
     });
 
-
     it('Debe devolver 500 si falla la búsqueda geoespacial en Redis', async () => {
         redisMock.geosearch.mockRejectedValue(undefined);
 
         // ACT
-        const respuesta = await request(app)
-            .get('/api/v1/conductores/cercanos')
-            .query({
-                origen_latitud: '-27.451',
-                origen_longitud: '-58.986',
-                tipo_vehiculo: 'AUTO'
-            });
+        const respuesta = await request(app).get('/api/v1/conductores/cercanos').query(consulta);
         //-----
 
         expect(respuesta.status).toBe(500);
@@ -700,5 +334,5 @@ describe('GET/api/v1/conductores/cercanos', () => {
     });
 });
 
-// RESERVA TEMPORAL O LIBERACIÓN
-// SALUD
+// RESERVA TEMPORAL O LIBERACIÓN: tests/observabilidad.test.ts y tests/reserva-cerrada.test.ts
+// SALUD: tests/observabilidad.test.ts
