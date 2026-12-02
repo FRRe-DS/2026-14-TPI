@@ -184,7 +184,9 @@ describe('PUT/api/v1/conductores/:conductor_id/ubicacion', () => {
 });
 
 // Los tests de PUT estado-operativo están en tests/estado-operativo.test.ts
-// Los tests de Estimaciones y Geodecodificación están en tests/mapas.test.ts y ors-externo.test.ts
+// Los tests de Estimaciones y Geocodificación están en tests/mapas.test.ts, tests/mapas-edge-cases.test.ts y tests/ors-externo.test.ts
+// Los tests complementarios de GET conductores/cercanos (validaciones, radios progresivos, M3 y privacidad) están en tests/cercanos.test.ts
+
 
 describe('GET/api/v1/conductores/cercanos', () => {
     const consulta = {
@@ -336,3 +338,4 @@ describe('GET/api/v1/conductores/cercanos', () => {
 
 // RESERVA TEMPORAL O LIBERACIÓN: tests/observabilidad.test.ts y tests/reserva-cerrada.test.ts
 // SALUD: tests/observabilidad.test.ts
+// CONTRATO OPENAPI (todos los endpoints contra contracts/openapi.yml): tests/contrato-openapi.test.ts
