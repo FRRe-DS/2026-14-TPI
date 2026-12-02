@@ -336,6 +336,6 @@ describe('GET/api/v1/conductores/cercanos', () => {
     });
 });
 
-// RESERVA TEMPORAL O LIBERACIÓN: tests/observabilidad.test.ts y tests/reserva-cerrada.test.ts
+// RESERVA TEMPORAL O LIBERACIÓN: tests/observabilidad.test.ts, tests/reserva-cerrada.test.ts, tests/integracion-redis.test.ts y tests/concurrencia-redis.test.ts
 // SALUD: tests/observabilidad.test.ts
 // CONTRATO OPENAPI (todos los endpoints contra contracts/openapi.yml): tests/contrato-openapi.test.ts
