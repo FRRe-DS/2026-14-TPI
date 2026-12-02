@@ -1,4 +1,4 @@
-# Levanta G14 usando su imagen (no compila nada), con Redis y datos de prueba.
+# Levanta G14 usando su imagen (no compila nada), con Redis, simulador de M3 y datos de prueba.
 #
 # Uso, desde esta carpeta:
 #   1) copiar ambiente.env.example con el nombre .env (los valores son opcionales)
@@ -18,9 +18,12 @@ services:
       - "${API_PORT:-3000}:3000"
     environment:
       REDIS_URL: redis://redis:6379
-      ORS_API_KEY: ${ORS_API_KEY}
+      M3_BASE_URL: ${M3_BASE_URL:-http://m3-simulador:8080}
+      ORS_API_KEY: ${ORS_API_KEY:-}
     depends_on:
       redis:
+        condition: service_healthy
+      m3-simulador:
         condition: service_healthy
       seed:
         condition: service_completed_successfully
@@ -29,6 +32,18 @@ services:
       interval: 10s
       timeout: 5s
       retries: 6
+
+  m3-simulador:
+    image: node:20-alpine
+    restart: unless-stopped
+    volumes:
+      - ./m3-simulador/server.mjs:/app/server.mjs:ro
+    command: ["node", "/app/server.mjs"]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
 
   redis:
     image: redis:7-alpine
@@ -48,4 +63,4 @@ services:
         condition: service_healthy
     volumes:
       - ./redis/seed.redis:/seed/seed.redis:ro
-    command: ["sh", "-c", "grep -v '^[[:space:]]*#' /seed/seed.redis | redis-cli -h redis"]
+    command: ["sh", "-c", "tr -d '\\r' < /seed/seed.redis | grep -v '^[[:space:]]*#' | redis-cli -h redis"]

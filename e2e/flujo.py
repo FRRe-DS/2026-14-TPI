@@ -15,9 +15,9 @@ from urllib import error, request
 fallas = []
 
 
-def llamar(metodo, url, cuerpo=None):
+def llamar(metodo, url, cuerpo=None, cabeceras_extra=None):
     datos = None
-    cabeceras = {}
+    cabeceras = dict(cabeceras_extra or {})
     if cuerpo is not None:
         datos = json.dumps(cuerpo).encode()
         cabeceras["Content-Type"] = "application/json"
@@ -63,7 +63,8 @@ def main():
     ahora = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     codigo, texto = llamar("PUT", f"{a.api}/api/v1/conductores/{nuevo}/ubicacion",
                            {"latitud": -27.451, "longitud": -58.986, "timestamp_ubicacion": ahora})
-    comprobar("guardar ubicacion", codigo == 200 and nuevo in texto, codigo, texto)
+    # 201 la primera vez (crea la ubicación), 200 al actualizarla
+    comprobar("guardar ubicacion", codigo in (200, 201) and nuevo in texto, codigo, texto)
 
     def cambiar_disponibilidad(disponible):
         return llamar("PUT", f"{a.api}/api/v1/conductores/{nuevo}/estado-operativo",
@@ -82,12 +83,17 @@ def main():
 
     solicitud = str(uuid.uuid4())
 
-    def reservar(id_solicitud, estado):
-        return llamar("POST", f"{a.api}/api/v1/conductores/1/reserva",
-                      {"solicitud_id": id_solicitud, "estado_temporal": estado})
+    def reservar(id_solicitud, estado, clave_idempotencia=None):
+        return llamar(
+            "POST",
+            f"{a.api}/api/v1/conductores/1/reserva",
+            {"solicitud_id": id_solicitud, "estado_temporal": estado},
+            {"Idempotency-Key": clave_idempotencia or str(uuid.uuid4())},
+        )
 
     codigo, texto = reservar(solicitud, "RESERVADO")
-    comprobar("reservar", codigo == 200, codigo, texto)
+    # 201 al crear la reserva temporal por primera vez
+    comprobar("reservar", codigo == 201, codigo, texto)
     codigo, texto = reservar(solicitud, "RESERVADO")
     comprobar("repetir la reserva del mismo titular", codigo == 200, codigo, texto)
     codigo, texto = llamar("GET", cercanos)
