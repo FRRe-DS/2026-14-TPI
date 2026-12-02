@@ -1,338 +1,250 @@
-<!DOCTYPE html>
+
+<!doctype html>
 <html lang="es">
 <head>
-<meta charset="UTF-8">
+<meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Conductores disponibles</title>
+<title>Panel de conductores disponibles</title>
 
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
 
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+
 <style>
+html, body {
+    margin: 0;
+    width: 100%;
+    height: 100%;
+    background: #0b0914;
+    overflow: hidden;
+}
+
 * {
     box-sizing: border-box;
 }
 
-body {
-    margin: 0;
-    min-height: 100vh;
-    padding: 20px;
-    display: grid;
-    place-items: center;
-    background: #e9eaf3;
-    font-family: Arial, sans-serif;
-    color: #17115f;
+#viewport {
+    position: fixed;
+    inset: 0;
+    width: 100vw;
+    height: 100vh;
 }
 
-.panel {
-    width: min(1400px, 100%);
-    height: min(760px, calc(100vh - 40px));
-    min-height: 600px;
-    padding: 26px;
-    background: #17115f;
-    border-radius: 30px;
-    display: grid;
-    grid-template-columns: 410px 1fr;
-    gap: 26px;
-    box-shadow: 0 20px 50px #17115f25;
+#stage {
+    width: 100vw;
+    height: 100vh;
+    font-family: 'Barlow Condensed', 'Arial Narrow', sans-serif;
 }
 
-.lateral {
+.panel-principal {
+    width: 100%;
+    height: 100%;
+    min-height: 0;
     display: flex;
-    flex-direction: column;
+}
+
+.panel-lateral {
+    width: 35.3%;
+    flex: 0 0 35.3%;
+    padding: 0 clamp(22px, 3.5vw, 50px);
+    gap: clamp(14px, 3vh, 30px);
+}
+
+.panel-mapa {
+    flex: 1;
     min-width: 0;
+    margin: 8vh 0;
+    border-radius: 36px 0 0 36px;
 }
 
-.cabecera {
-    padding: 20px 25px 28px;
-    text-align: center;
-    color: white;
-}
+@media (max-width: 760px) {
+    html, body {
+        overflow: auto;
+    }
 
-h1 {
-    font-size: 62px;
-    margin: 0 0 28px;
-}
+    #viewport {
+        position: relative;
+        height: auto;
+        min-height: 100vh;
+    }
 
-.cabecera p {
-    font-size: 17px;
-    font-weight: bold;
-    margin: 0 0 20px;
-}
+    #stage {
+        height: auto;
+        min-height: 100vh;
+    }
 
-.filtros {
-    display: flex;
-    gap: 12px;
-}
+    .panel-principal {
+        height: auto;
+        min-height: 100vh;
+        flex-direction: column;
+    }
 
-button {
-    flex: 1;
-    padding: 13px;
-    border: 2px solid white;
-    border-radius: 25px;
-    background: transparent;
-    color: white;
-    font-size: 15px;
-    font-weight: bold;
-    cursor: pointer;
-    transition: 0.2s;
-}
+    .panel-lateral {
+        width: 100%;
+        flex: auto;
+        padding: 28px 24px;
+        gap: 18px;
+    }
 
-button.activo,
-button:hover {
-    background: white;
-    color: #17115f;
-}
-
-.estadisticas {
-    flex: 1;
-    padding: 28px;
-    background: #fffff3;
-    border-radius: 0 0 0 25px;
-}
-
-.estado {
-    display: flex;
-    justify-content: space-between;
-    font-size: 15px;
-    color: #68718a;
-    margin-bottom: 20px;
-}
-
-.punto {
-    color: #20b76a;
-}
-
-.total {
-    padding: 22px 25px;
-    border-radius: 20px;
-    background: #17115f;
-    color: white;
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    font-weight: bold;
-    font-size: 18px;
-}
-
-.total strong {
-    font-size: 60px;
-}
-
-.contadores {
-    display: flex;
-    gap: 14px;
-    margin-top: 16px;
-}
-
-.tarjeta {
-    flex: 1;
-    padding: 18px 20px;
-    border: 2px solid #17115f;
-    border-radius: 20px;
-}
-
-.tarjeta b {
-    font-size: 15px;
-}
-
-.tarjeta strong {
-    display: block;
-    font-size: 48px;
-    margin-top: 5px;
-}
-
-.mapa {
-    position: relative;
-    min-width: 0;
-    border-radius: 17px;
-    overflow: hidden;
+    .panel-mapa {
+        flex: none;
+        height: 55vh;
+        min-height: 360px;
+        margin: 0;
+        border-radius: 24px 24px 0 0;
+    }
 }
 
 #mapa {
     position: absolute;
     inset: 0;
+    width: 100%;
+    height: 100%;
+    z-index: 1;
+    background: #e9e5de;
 }
 
-.leyenda {
-    position: absolute;
-    z-index: 500;
-    bottom: 15px;
-    left: 15px;
-    padding: 11px 16px;
-    border-radius: 20px;
-    background: white;
-    font-size: 13px;
-    font-weight: bold;
+.leaflet-container {
+    font-family: Inter, Arial, sans-serif;
 }
 
-.leyenda span {
-    margin-right: 12px;
+.leaflet-control-attribution {
+    font-size: 9px !important;
 }
 
-.azul {
-    color: #3478ff;
+.marcador-mapa {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 38px;
+    height: 30px;
+    filter: drop-shadow(0 1px 2px rgba(18,16,28,.65));
 }
 
-.rojo {
-    color: #f04b40;
+.marcador-mapa svg {
+    display: block;
+    overflow: visible;
 }
-
-.marcador {
-    width: 18px;
-    height: 29px;
-    border: 2px solid white;
-    border-radius: 7px;
-    background: #3478ff;
-    box-shadow: 0 1px 4px #0005;
-}
-
-.marcador.moto {
-    width: 11px;
-    height: 24px;
-    background: #f04b40;
-    border-radius: 6px;
-}
-
-.leaflet-div-icon {
-    background: none;
-    border: 0;
-}
-
-@media(max-width: 760px) {
-
-    body {
-        padding: 0;
-    }
-
-    .panel {
-        width: 100%;
-        height: 100vh;
-        min-height: 0;
-        padding: 12px;
-        border-radius: 0;
-        grid-template-columns: 1fr;
-        grid-template-rows: auto 1fr;
-        gap: 12px;
-    }
-
-    .cabecera {
-        padding: 12px;
-    }
-
-    h1 {
-        font-size: 40px;
-        margin-bottom: 12px;
-    }
-
-    .cabecera p {
-        font-size: 15px;
-        margin-bottom: 12px;
-    }
-
-    button {
-        padding: 10px;
-        font-size: 13px;
-    }
-
-    .estadisticas {
-        padding: 14px;
-    }
-
-    .estado {
-        font-size: 12px;
-        margin-bottom: 12px;
-    }
-
-    .total {
-        padding: 10px 16px;
-        font-size: 15px;
-    }
-
-    .total strong {
-        font-size: 38px;
-    }
-
-    .contadores {
-        gap: 10px;
-        margin-top: 12px;
-    }
-
-    .tarjeta {
-        padding: 9px 14px;
-    }
-
-    .tarjeta b {
-        font-size: 13px;
-    }
-
-    .tarjeta strong {
-        font-size: 32px;
-    }
-}
-
 </style>
 </head>
 
 <body>
 
-<div class="panel">
+<div id="viewport">
+<div id="stage">
 
-    <section class="lateral">
+<div class="panel-principal" style="background:#12101c;font-family:'Inter',sans-serif;color:#ffffff;position:relative;overflow:hidden">
 
-        <header class="cabecera">
+    <div style="position:absolute;left:-60px;top:160px;width:700px;height:620px;background:radial-gradient(closest-side,rgba(10,120,50,0.8),rgba(10,120,50,0));"></div>
 
-            <h1>Módulo 4</h1>
+    <div class="panel-lateral" style="display:flex;flex-direction:column;justify-content:center">
 
-            <p>Vehículos disponibles</p>
-
-            <div class="filtros">
-                <button id="btnMotos" class="activo">Motos</button>
-                <button id="btnAutos" class="activo">Autos</button>
+        <div>
+            <div style="font-family:'Barlow Condensed',sans-serif;font-weight:700;font-size:72px;line-height:0.95;text-transform:uppercase">
+                Conductores
             </div>
 
-        </header>
+            <div style="display:flex;align-items:flex-end;justify-content:space-between;padding-left:40px">
 
-        <div class="estadisticas">
-
-            <div class="estado">
-                <span><span class="punto">●</span> En vivo</span>
-                <span id="actualizado">Esperando datos...</span>
-            </div>
-
-            <div class="total">
-                Total disponibles
-                <strong id="total">0</strong>
-            </div>
-
-            <div class="contadores">
-
-                <div class="tarjeta">
-                    <b class="azul">■ Autos</b>
-                    <strong id="autos">0</strong>
+                <div id="totalConductores" style="font-family:'Barlow Condensed',sans-serif;font-weight:700;font-size:112px;line-height:0.95">
+                    0
                 </div>
 
-                <div class="tarjeta">
-                    <b class="rojo">■ Motos</b>
-                    <strong id="motos">0</strong>
+                <div style="padding-bottom:14px;font-size:17px;letter-spacing:4px;text-transform:uppercase;color:#e4e3ee">
+                    Disponibles
                 </div>
 
             </div>
-
         </div>
 
-    </section>
+        <div style="display:flex;gap:16px;border-top:1px solid rgba(255,255,255,0.22);padding-top:26px">
 
-    <div class="mapa">
+            <div style="flex:1;border:1px solid rgba(255,255,255,0.22);border-radius:14px;padding:16px 18px;background:rgba(18,16,28,0.55)">
 
-        <div id="mapa"></div>
+                <div style="display:flex;align-items:center;gap:8px;font-size:13px;letter-spacing:3px;text-transform:uppercase;color:#d4d3e0">
 
-        <div class="leyenda">
-            <span class="azul">■ Auto</span>
-            <span class="rojo">■ Moto</span>
+                    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <circle cx="5.5" cy="16.5" r="3"/>
+                        <circle cx="18.5" cy="16.5" r="3"/>
+                        <path d="M5.5 16.5 9 9h5l4.5 7.5M14 9l-1-3h-3"/>
+                    </svg>
+
+                    Motos
+                </div>
+
+                <div id="totalMotos" style="font-family:'Barlow Condensed',sans-serif;font-weight:700;font-size:56px;line-height:1.05">
+                    0
+                </div>
+
+            </div>
+
+            <div style="flex:1;border:1px solid rgba(255,255,255,0.22);border-radius:14px;padding:16px 18px;background:rgba(18,16,28,0.55)">
+
+                <div style="display:flex;align-items:center;gap:8px;font-size:13px;letter-spacing:3px;text-transform:uppercase;color:#d4d3e0">
+
+                    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M3 15v-3l2-5h14l2 5v3zM3 15v3h3v-3M18 15v3h3v-3"/>
+                        <circle cx="7.5" cy="12.5" r="0.6"/>
+                        <circle cx="16.5" cy="12.5" r="0.6"/>
+                    </svg>
+
+                    Autos
+                </div>
+
+                <div id="totalAutos" style="font-family:'Barlow Condensed',sans-serif;font-weight:700;font-size:56px;line-height:1.05">
+                    0
+                </div>
+
+            </div>
+
         </div>
 
     </div>
 
+    <div class="panel-mapa" style="position:relative;overflow:hidden;background:#e9e5de;box-shadow:0 0 60px rgba(61,220,132,0.18)">
+
+        <div id="mapa"></div>
+
+        <div style="position:absolute;z-index:500;bottom:22px;right:22px;background:#12101c;color:#d4d3e0;font-size:13px;padding:9px 16px;border-radius:20px;display:flex;align-items:center;gap:16px">
+
+            <span style="display:flex;align-items:center;gap:8px">
+                <svg width="30" height="19" viewBox="0 0 32 20" style="color:#3ddc84" aria-hidden="true">
+                    <circle cx="6" cy="14.5" r="3.8" fill="none" stroke="currentColor" stroke-width="2"/>
+                    <circle cx="26" cy="14.5" r="3.8" fill="none" stroke="currentColor" stroke-width="2"/>
+                    <path d="M6 14.5L12 9.5H20L26 14.5M26 14.5L22.5 6H25M7.5 8.5H12.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+                    <path d="M12 9.5L14 6.5H19.5L20 9.5Z" fill="currentColor"/>
+                </svg>
+                Moto
+            </span>
+
+            <span style="display:flex;align-items:center;gap:8px">
+                <svg width="30" height="19" viewBox="0 0 32 20" style="color:#3ddc84" aria-hidden="true">
+                    <path d="M2 14V10Q2 8.5 4 8L8 7.5L11 3.5Q12 2.5 13.5 2.5H20Q21.5 2.5 22.5 3.5L25 7.5L28.5 8.2Q30 8.6 30 10V14Z" fill="currentColor"/>
+                    <path d="M12.3 7L14 4.2H19.5L21.5 7Z" fill="#12101c" fill-opacity="0.6"/>
+                    <circle cx="8" cy="14.5" r="3.2" fill="#12101c"/>
+                    <circle cx="24" cy="14.5" r="3.2" fill="#12101c"/>
+                    <circle cx="8" cy="14.5" r="1.2" fill="currentColor"/>
+                    <circle cx="24" cy="14.5" r="1.2" fill="currentColor"/>
+                </svg>
+                Auto
+            </span>
+
+        </div>
+
+        <div style="position:absolute;z-index:500;bottom:22px;left:22px;background:#12101c;color:#d4d3e0;font-size:13px;padding:9px 16px;border-radius:20px;display:flex;align-items:center;gap:10px">
+
+            <span id="estadoApiPunto" style="width:9px;height:9px;border-radius:50%;background:#e0a83e;box-shadow:0 0 10px #e0a83e"></span>
+
+            <span id="estadoApi">Conectando con API...</span>
+
+        </div>
+
+    </div>
+
+</div>
+
+</div>
 </div>
 
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
@@ -355,158 +267,295 @@ L.tileLayer(
 
 const marcadores = {};
 
-let verAutos = true;
-let verMotos = true;
-let centrado = false;
+let mapaCentrado = false;
 
-function actualizarMapa(conductores) {
+// Todos los marcadores representan conductores disponibles.
+// Por eso todos utilizan el mismo color verde.
+function iconoVehiculo(tipo) {
 
-    let autos = 0;
-    let motos = 0;
+    const color = '#3ddc84';
+    const oscuro = '#12101c';
 
-    const actuales = new Set();
+    const moto = `
+        <svg viewBox="0 0 32 20" width="34" height="22" aria-hidden="true">
 
-    conductores.forEach(c => {
+            <circle cx="6" cy="14.5" r="3.8"
+                fill="none" stroke="${color}" stroke-width="2"/>
 
-        const id = String(c.conductor_id);
-        const tipo = c.tipo_vehiculo;
+            <circle cx="26" cy="14.5" r="3.8"
+                fill="none" stroke="${color}" stroke-width="2"/>
+
+            <path d="M6 14.5L12 9.5H20L26 14.5M26 14.5L22.5 6H25M7.5 8.5H12.5"
+                fill="none" stroke="${color}" stroke-width="2"
+                stroke-linecap="round" stroke-linejoin="round"/>
+
+            <path d="M12 9.5L14 6.5H19.5L20 9.5Z"
+                fill="${color}"/>
+
+        </svg>`;
+
+    const auto = `
+        <svg viewBox="0 0 32 20" width="36" height="23" aria-hidden="true">
+
+            <path d="M2 14V10Q2 8.5 4 8L8 7.5L11 3.5Q12 2.5 13.5 2.5H20Q21.5 2.5 22.5 3.5L25 7.5L28.5 8.2Q30 8.6 30 10V14Z"
+                fill="${color}" stroke="${oscuro}" stroke-width="1"/>
+
+            <path d="M12.3 7L14 4.2H19.5L21.5 7Z"
+                fill="${oscuro}" fill-opacity=".6"/>
+
+            <circle cx="8" cy="14.5" r="3.2" fill="${oscuro}"/>
+            <circle cx="24" cy="14.5" r="3.2" fill="${oscuro}"/>
+
+            <circle cx="8" cy="14.5" r="1.2" fill="${color}"/>
+            <circle cx="24" cy="14.5" r="1.2" fill="${color}"/>
+
+        </svg>`;
+
+    return L.divIcon({
+        className: '',
+        html: `
+            <div class="marcador-mapa">
+                ${tipo === 'MOTO' ? moto : auto}
+            </div>
+        `,
+        iconSize: [38, 30],
+        iconAnchor: [19, 15]
+    });
+}
+
+// Popup de información del conductor.
+function crearPopup(id, tipo) {
+
+    const contenido = document.createElement('div');
+
+    const conductor = document.createElement('div');
+    conductor.textContent = `Conductor: ${id}`;
+
+    const vehiculo = document.createElement('div');
+    vehiculo.textContent =
+        `Vehículo: ${tipo === 'MOTO' ? 'Moto' : 'Auto'}`;
+
+    const estado = document.createElement('div');
+    estado.textContent = 'Estado: Disponible para recibir viajes';
+
+    contenido.append(conductor, vehiculo, estado);
+
+    return contenido;
+}
+
+// Valida los datos recibidos de la API.
+// Solo acepta conductores disponibles.
+function validarConductores(datos) {
+
+    if (!Array.isArray(datos)) {
+        throw new Error('La respuesta no contiene un array de conductores');
+    }
+
+    const resultado = [];
+    const idsVistos = new Set();
+
+    datos.forEach(c => {
+
+        const id = String(c.conductor_id ?? '');
+        const tipo = String(c.tipo_vehiculo ?? '').toUpperCase();
+
         const lat = Number(c.latitud);
         const lon = Number(c.longitud);
 
         if (
+            !id ||
             !['AUTO', 'MOTO'].includes(tipo) ||
             !Number.isFinite(lat) ||
             !Number.isFinite(lon) ||
             lat < -90 || lat > 90 ||
-            lon < -180 || lon > 180
-        ) return;
-
-        actuales.add(id);
-
-        if (tipo === 'AUTO') autos++;
-        else motos++;
-
-        const clase = tipo === 'AUTO' ? 'auto' : 'moto';
-
-        // CREAR MARCADOR
-        if (!marcadores[id]) {
-
-            marcadores[id] = {
-                tipo: tipo,
-
-                marker: L.marker([lat, lon], {
-                    icon: L.divIcon({
-                        className: '',
-                        html: `<div class="marcador ${clase}"></div>`,
-                        iconSize: tipo === 'AUTO' ? [18, 29] : [11, 24],
-                        iconAnchor: tipo === 'AUTO' ? [9, 14] : [5, 12]
-                    })
-                })
-            };
+            lon < -180 || lon > 180 ||
+            c.disponible !== true ||
+            idsVistos.has(id)
+        ) {
+            return;
         }
 
-        const dato = marcadores[id];
+        idsVistos.add(id);
 
-        dato.marker.setLatLng([lat, lon]);
-
-        if (dato.tipo !== tipo) {
-
-            dato.tipo = tipo;
-
-            dato.marker.setIcon(L.divIcon({
-                className: '',
-                html: `<div class="marcador ${clase}"></div>`,
-                iconSize: tipo === 'AUTO' ? [18, 29] : [11, 24],
-                iconAnchor: tipo === 'AUTO' ? [9, 14] : [5, 12]
-            }));
-        }
-
-        // MOSTRAR U OCULTAR SEGÚN FILTRO
-        const visible =
-            (tipo === 'AUTO' && verAutos) ||
-            (tipo === 'MOTO' && verMotos);
-
-        if (visible && !mapa.hasLayer(dato.marker)) {
-            dato.marker.addTo(mapa);
-        }
-
-        if (!visible && mapa.hasLayer(dato.marker)) {
-            mapa.removeLayer(dato.marker);
-        }
-
-        // CENTRAR UNA SOLA VEZ
-        if (!centrado) {
-            mapa.setView([lat, lon], 14);
-            centrado = true;
-        }
-
+        resultado.push({
+            conductor_id: id,
+            tipo_vehiculo: tipo,
+            latitud: lat,
+            longitud: lon
+        });
     });
 
-    // ELIMINAR CONDUCTORES QUE YA NO ESTÁN DISPONIBLES
-    Object.keys(marcadores).forEach(id => {
-
-        if (!actuales.has(id)) {
-
-            mapa.removeLayer(marcadores[id].marker);
-
-            delete marcadores[id];
-        }
-
-    });
-
-    // ACTUALIZAR CONTADORES
-    document.getElementById('total').textContent = autos + motos;
-    document.getElementById('autos').textContent = autos;
-    document.getElementById('motos').textContent = motos;
-
-    document.getElementById('actualizado').textContent =
-        'Actualizado ahora';
+    return resultado;
 }
 
 
-// FILTRO DE AUTOS
-document.getElementById('btnAutos').onclick = function () {
-    verAutos = !verAutos;
-    this.classList.toggle('activo', verAutos);
-    actualizar();
-};
+// Actualiza los tres contadores del panel.
+function actualizarPanel(conductores) {
+
+    let motos = 0;
+    let autos = 0;
+
+    conductores.forEach(c => {
+
+        if (c.tipo_vehiculo === 'MOTO') motos++;
+
+        if (c.tipo_vehiculo === 'AUTO') autos++;
+
+    });
+
+    document.getElementById('totalConductores').textContent =
+        conductores.length;
+
+    document.getElementById('totalMotos').textContent = motos;
+
+    document.getElementById('totalAutos').textContent = autos;
+}
 
 
-// FILTRO DE MOTOS
-document.getElementById('btnMotos').onclick = function () {
-    verMotos = !verMotos;
-    this.classList.toggle('activo', verMotos);
-    actualizar();
-};
+// Actualiza, crea o elimina los marcadores del mapa.
+function actualizarMapa(conductores) {
 
+    const actuales = new Set();
+    const posiciones = [];
 
-// CONSULTAR API
-async function actualizar() {
+    conductores.forEach(c => {
+
+        const id = c.conductor_id;
+        const tipo = c.tipo_vehiculo;
+
+        const lat = c.latitud;
+        const lon = c.longitud;
+
+        actuales.add(id);
+        posiciones.push([lat, lon]);
+
+        const popup = crearPopup(id, tipo);
+
+        const existente = marcadores[id];
+
+        if (!existente) {
+            const marker = L.marker([lat, lon], {
+                icon: iconoVehiculo(tipo),
+                zIndexOffset: 1000
+            }).addTo(mapa);
+
+            marker.bindPopup(popup);
+
+            marcadores[id] = {
+                marker,
+                tipo
+            };
+
+        } else {
+            existente.marker.setLatLng([lat, lon]);
+
+            if (existente.tipo !== tipo) {
+                existente.marker.setIcon(iconoVehiculo(tipo));
+                existente.tipo = tipo;
+            }
+
+            existente.marker.setPopupContent(popup);
+
+            if (!mapa.hasLayer(existente.marker)) {
+                existente.marker.addTo(mapa);
+            }
+        }
+    });
+
+    // Elimina los conductores que ya no aparecen en la respuesta.
+    Object.keys(marcadores).forEach(id => {
+        if (!actuales.has(id)) {
+            mapa.removeLayer(marcadores[id].marker);
+            delete marcadores[id];
+        }
+    });
+
+    // Centra el mapa una sola vez cuando llegan conductores.
+    if (!mapaCentrado && posiciones.length > 0) {
+        if (posiciones.length === 1) {
+            mapa.setView(posiciones[0], 15);
+        } else {
+            mapa.fitBounds(posiciones, {
+                padding: [35, 35],
+                maxZoom: 15
+            });
+        }
+        mapaCentrado = true;
+    }
+}
+
+// Actualiza el indicador visual de conexión con la API.
+function actualizarEstadoApi(mensaje, conectado) {
+    const estado = document.getElementById('estadoApi');
+    const punto = document.getElementById('estadoApiPunto');
+
+    estado.textContent = mensaje;
+
+    if (conectado) {
+        punto.style.background = '#3ddc84';
+        punto.style.boxShadow = '0 0 10px #3ddc84';
+    } else {
+        punto.style.background = '#e05252';
+        punto.style.boxShadow = '0 0 10px #e05252';
+    }
+}
+
+let consultaEnCurso = false;
+
+async function actualizarConductores() {
+    if (consultaEnCurso) return;
+        consultaEnCurso = true;
+
     try {
-        const respuesta = await fetch('/api/v1/conductores');
+        const respuesta = await fetch('/api/v1/conductores', {
+            method: 'GET',
+            cache: 'no-store',
+            signal: AbortSignal.timeout(5000),
+            headers: {
+                'Accept': 'application/json'
+
+                // Si JWT está activo, agregar:
+                // 'Authorization': `Bearer ${token}`
+            }
+        });
 
         if (!respuesta.ok) {
-            throw new Error('Error al consultar el endpoint');
+            throw new Error('HTTP ' + respuesta.status);
         }
 
         const datos = await respuesta.json();
 
-        actualizarMapa(datos.conductores || []);
+        if (!Array.isArray(datos.conductores)) {
+            throw new Error('Formato de respuesta inválido');
+        }
+
+        const conductores = validarConductores(datos.conductores);
+
+        actualizarMapa(conductores);
+        actualizarPanel(conductores);
+        actualizarEstadoApi('En vivo · actualizado ahora', true);
 
     } catch (error) {
+        console.error(
+            'Error al consultar /api/v1/conductores:',
+            error
+        );
+        actualizarEstadoApi('Error de conexión con API', false);
 
-        console.error('Error al obtener conductores:', error);
-
-        document.getElementById('actualizado').textContent =
-            'Error de conexión';
+    } finally {
+        consultaEnCurso = false;
     }
 }
 
+actualizarConductores();
 
-actualizar();
+setInterval(actualizarConductores, 3000);
 
-setInterval(actualizar, 2000);
+window.addEventListener('resize', () => {
+    mapa.invalidateSize();
+});
 
 </script>
+
 </body>
 </html>
