@@ -14,7 +14,15 @@ import {
 import { requestId, REQUEST_ID_HEADER } from './middleware/requestId.js';
 import { autenticacion, autenticacionActiva } from './middleware/autenticacion.js';
 import { sendProblem, logError, notFoundHandler, errorHandler } from './errors/problem.js';
-import { calcularRutaORS, geocodificarDireccionORS } from './mapas.js';
+import { calcularRutaORS, obtenerRutaORS, geocodificarDireccionORS } from './mapas.js';
+import {
+    obtenerTokenM1,
+    renovarTokenM1,
+    TokenM1Error,
+    tokenM1Configurado,
+    configuracionTokenM1Incompleta,
+    variablesTokenM1Faltantes,
+} from './tokenM1.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -399,6 +407,17 @@ async function consultarConductoresM3(
         throw new M3UnavailableError('M3_BASE_URL no está configurado.');
     }
 
+    // Token de M4 emitido por M1 (client credentials). null si M1_* no está configurado:
+    // en ese caso se llama a M3 sin Authorization, como antes (simulador y CI).
+    let token: string | null;
+    try {
+        token = await obtenerTokenM1();
+    } catch (error) {
+        // Sin token no se puede consultar a M3: para el cliente es lo mismo que M3 caído
+        const motivo = error instanceof TokenM1Error ? error.message : 'error desconocido';
+        throw new M3UnavailableError(`No se pudo obtener el token de M1 para consultar M3: ${motivo}`);
+    }
+
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), M3_TIMEOUT_MS);
 
@@ -406,14 +425,36 @@ async function consultarConductoresM3(
         return await Promise.all(
             ids.map(async (id): Promise<ConductorM3 | null> => {
                 const url = `${baseUrl}/conductores/${encodeURIComponent(id)}`;
-                const respuesta = await fetch(url, {
+                const pedirAM3 = (tokenActual: string | null) => fetch(url, {
                     method: 'GET',
                     headers: {
                         Accept: 'application/json',
                         [REQUEST_ID_HEADER]: requestIdActual,
+                        ...(tokenActual && { Authorization: `Bearer ${tokenActual}` }),
                     },
                     signal: controller.signal,
                 });
+
+                let respuesta = await pedirAM3(token);
+
+                // M3 rechazó el token (vencido o revocado): se renueva UNA vez y se reintenta.
+                // renovarTokenM1 evita pedir varios tokens si varios conductores reciben 401 a la vez.
+                if (respuesta.status === 401 && token) {
+                    let tokenNuevo: string | null;
+                    try {
+                        tokenNuevo = await renovarTokenM1(token);
+                    } catch (error) {
+                        const motivo = error instanceof TokenM1Error ? error.message : 'error desconocido';
+                        throw new M3UnavailableError(`No se pudo renovar el token de M1 para consultar M3: ${motivo}`);
+                    }
+                    respuesta = await pedirAM3(tokenNuevo);
+                }
+
+                if (respuesta.status === 401) {
+                    throw new M3UnavailableError(
+                        `M3 rechazó la autenticación de M4 (HTTP 401) al consultar el conductor ${id}.`
+                    );
+                }
 
                 // Si el conductor ya no existe en M3, se descarta sin tirar 503
                 if (respuesta.status === 404) {
@@ -987,7 +1028,10 @@ app.post('/api/v1/conductores/:conductor_id/reserva', async (req: Request, res: 
 // ============================================================================
 // 5. ESTIMACIÓN DE RUTAS, GEOCODIFICACIÓN Y HEALTHCHECKS
 // ============================================================================
-app.get('/api/v1/rutas/estimacion', async (req: Request, res: Response): Promise<any> => {
+// La comparten /api/v1/rutas/estimacion (con JWT) y /mapa/api/ruta (para el mapa): misma validación,
+// cambia solo la función de cálculo (la del mapa agrega la geometría, que no está en el contrato).
+const responderEstimacionRuta = (calcular: typeof calcularRutaORS) =>
+    async (req: Request, res: Response): Promise<any> => {
     const origenLat = parseFloat(String(req.query.origen_latitud ?? 'NaN'));
     const origenLon = parseFloat(String(req.query.origen_longitud ?? 'NaN'));
     const destinoLat = parseFloat(String(req.query.destino_latitud ?? 'NaN'));
@@ -1011,7 +1055,7 @@ app.get('/api/v1/rutas/estimacion', async (req: Request, res: Response): Promise
         );
     }
 
-    const resultado = await calcularRutaORS(
+    const resultado = await calcular(
         origenLat,
         origenLon,
         destinoLat,
@@ -1020,7 +1064,9 @@ app.get('/api/v1/rutas/estimacion', async (req: Request, res: Response): Promise
     );
 
     return res.status(200).json(resultado);
-});
+};
+
+app.get('/api/v1/rutas/estimacion', responderEstimacionRuta(calcularRutaORS));
 
 app.post('/api/v1/geocodificaciones', async (req: Request, res: Response): Promise<any> => {
     const body = req.body || {};
@@ -1064,81 +1110,16 @@ app.get('/health/ready', async (req: Request, res: Response): Promise<any> => {
     }
 });
 
-//ENDPOINT HTML
-app.get('/api/v1/conductores', async (req: Request, res: Response): Promise<any> => {
-    try {
-        // Obtener conductores disponibles por tipo de vehículo
-        const [autos, motos] = await Promise.all([
-            trazarRedis('SMEMBERS', () => redisClient.smembers('conductores:disponibles:AUTO')),
-            trazarRedis('SMEMBERS', () => redisClient.smembers('conductores:disponibles:MOTO'))
-        ]);
-        
-        const candidatos = [
-            ...autos.map(id => ({ id, tipo: 'AUTO' })),
-            ...motos.map(id => ({ id, tipo: 'MOTO' }))
-        ];
-        
-        if (candidatos.length === 0) {
-            return res.status(200).json({
-                conductores: [],
-                generado_en: new Date().toISOString()
-            });
-        }
-
-        const pipe = redisClient.pipeline();
-        for (const c of candidatos) {
-            pipe.exists(`conductor:${c.id}:activo`);
-            pipe.exists(`conductor:${c.id}:reserva`);
-            pipe.geopos('conductores_geo', c.id);
-        }
-
-        const resultados = await trazarRedis('PIPELINE', () => pipe.exec()) ?? [];
-
-        const conductores: Array<{
-            conductor_id: string;
-            tipo_vehiculo: string;
-            longitud: number;
-            latitud: number;
-        }> = [];
-
-        for (let i = 0; i < candidatos.length; i++) {
-            const activo = resultados[i * 3]?.[1] === 1;
-            const reservado = resultados[i * 3 + 1]?.[1] === 1;
-            const posicion = resultados[i * 3 + 2]?.[1] as any[] | null;
-
-            // Validar disponibilidad y ubicación
-            if (!activo || reservado || !posicion?.[0]) continue;
-
-            const ubicacion = posicion[0];
-
-            conductores.push({
-                conductor_id: candidatos[i].id,
-                tipo_vehiculo: candidatos[i].tipo,
-                longitud: parseFloat(ubicacion[0]),
-                latitud: parseFloat(ubicacion[1])
-            });
-        }
-
-        return res.status(200).json({
-            conductores,
-            generado_en: new Date().toISOString()
-        });
-    } catch (error) {
-        logError(req, error);
-        return sendProblem(req, res, {
-            status: 500,
-            title: 'Error interno',
-            detail: 'No se pudo listar los conductores.',
-        });
-    }
-});
-
-// ENDPOINT HTML
-app.get('/api/v1/conductores', async (req: Request, res: Response): Promise<any> => {
+// ============================================================================
+// 6. RUTAS INTERNAS DEL MAPA (front/mapa.html)
+// ============================================================================
+// Quedan FUERA de /api/v1 a propósito: el mapa es una pantalla de demo que no maneja
+// tokens de M1, y así todo /api/v1 sigue exigiendo JWT. No forman parte del contrato.
+app.get('/mapa/api/conductores', async (req: Request, res: Response): Promise<any> => {
     try {
         //Obtener todos los conductores del índice geográfico
         const ids = await trazarRedis('ZRANGE', () =>
-            redisClient.zrange('conductores_geo', 0, -1)
+            redisClient.zrange('conductores_geo', '0', '-1')
         );
 
         if (ids.length === 0) {
@@ -1279,6 +1260,7 @@ app.get('/api/v1/conductores', async (req: Request, res: Response): Promise<any>
             tipo_vehiculo: string;
             latitud: number;
             longitud: number;
+            disponible: true;
         }> = [];
 
         for (let i = 0; i < candidatos.length; i++) {
@@ -1303,7 +1285,9 @@ app.get('/api/v1/conductores', async (req: Request, res: Response): Promise<any>
                 conductor_id: candidato.conductor_id,
                 tipo_vehiculo: tipoVehiculo,
                 latitud: candidato.latitud,
-                longitud: candidato.longitud
+                longitud: candidato.longitud,
+                // Solo se listan conductores conectados, disponibles y sin reserva
+                disponible: true
             });
         }
 
@@ -1318,6 +1302,17 @@ app.get('/api/v1/conductores', async (req: Request, res: Response): Promise<any>
     } catch (error) {
         logError(req, error);
 
+        // Igual que /conductores/cercanos: si M3 no responde no se puede validar a nadie
+        if (error instanceof M3UnavailableError) {
+            return sendProblem(req, res, {
+                status: 503,
+                type: '/errores/m3-no-disponible',
+                title: 'Dependencia no disponible',
+                detail: 'No se pudo validar la habilitación o el vehículo de los conductores con M3.',
+                code: 'M3_UNAVAILABLE',
+            });
+        }
+
         return sendProblem(req, res, {
             status: 500,
             title: 'Error interno',
@@ -1325,6 +1320,11 @@ app.get('/api/v1/conductores', async (req: Request, res: Response): Promise<any>
         });
     }
 });
+
+// Estimación de ruta para el mapa: misma validación y mismo cálculo (ORS o fallback local)
+// que GET /api/v1/rutas/estimacion, más el trazado por calles (geometria), y sin JWT.
+// Solo se llama cuando el usuario hace clic.
+app.get('/mapa/api/ruta', responderEstimacionRuta(obtenerRutaORS));
 
 // Montar la interfaz de Swagger
 app.use('/docs', swaggerUi.serve, swaggerUi.setup(swaggerDocument));
@@ -1337,6 +1337,15 @@ if (process.env.NODE_ENV !== 'test') {
         console.log(`[M4] Servidor TypeScript ejecutándose en el puerto ${PORT}`);
         if (!autenticacionActiva()) {
             console.warn('[M4] Autenticación JWT DESACTIVADA: falta configurar JWT_SECRETO o JWT_JWKS_URL');
+        }
+        // Token de M4 para llamar a M3: solo se informan los NOMBRES de las variables, nunca sus valores
+        if (configuracionTokenM1Incompleta()) {
+            console.warn(
+                `[M4] Token de M1 para M3 DESACTIVADO: configuración incompleta, falta ${variablesTokenM1Faltantes().join(', ')}. ` +
+                'M4 llama a M3 sin Authorization.'
+            );
+        } else if (!tokenM1Configurado()) {
+            console.log('[M4] M1_TOKEN_URL, M1_CLIENT_ID y M1_CLIENT_SECRET sin configurar: M4 llama a M3 sin Authorization');
         }
     });
     const detener = () => servidor.close(() => {

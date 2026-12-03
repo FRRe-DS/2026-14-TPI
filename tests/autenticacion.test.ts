@@ -5,7 +5,11 @@ import { SignJWT } from 'jose';
 // Mock de Redis: estos tests solo prueban la autenticación
 vi.mock('ioredis', () => ({
     Redis: vi.fn(function () {
-        return { geosearch: vi.fn().mockResolvedValue([]), ping: vi.fn().mockResolvedValue('PONG') };
+        return {
+            geosearch: vi.fn().mockResolvedValue([]),
+            zrange: vi.fn().mockResolvedValue([]),
+            ping: vi.fn().mockResolvedValue('PONG')
+        };
     })
 }));
 
@@ -125,6 +129,20 @@ describe('Autenticación JWT', () => {
             expect(respuesta.status).toBe(401);
             expect(respuesta.headers['x-request-id']).toBe('pedido-sin-token');
             expect(respuesta.body.trace_id).toBe('pedido-sin-token');
+        });
+
+        it('el mapa (/mapa/api) no exige token y /api/v1 lo sigue exigiendo', async () => {
+            const mapa = await request(app).get('/mapa/api/conductores');
+            const ruta = await request(app).get(RUTA.replace('/api/v1/rutas/estimacion', '/mapa/api/ruta'));
+            const cercanos = await request(app).get(
+                '/api/v1/conductores/cercanos?origen_latitud=-27.4511&origen_longitud=-58.9867&tipo_vehiculo=AUTO'
+            );
+
+            expect(mapa.status).toBe(200);
+            expect(mapa.body.conductores).toEqual([]);
+            expect(ruta.status).toBe(200);
+            expect(cercanos.status).toBe(401);
+            expect(cercanos.headers['www-authenticate']).toBe('Bearer');
         });
     });
 });

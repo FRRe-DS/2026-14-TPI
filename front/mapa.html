@@ -126,6 +126,63 @@ html, body {
     display: block;
     overflow: visible;
 }
+
+#panelRuta {
+    position: absolute;
+    z-index: 500;
+    top: 22px;
+    right: 22px;
+    width: 250px;
+    max-width: calc(100% - 44px);
+    background: #12101c;
+    color: #d4d3e0;
+    font-family: Inter, Arial, sans-serif;
+    font-size: 13px;
+    padding: 14px 16px;
+    border-radius: 14px;
+    box-shadow: 0 4px 18px rgba(18,16,28,.35);
+}
+
+#panelRuta .titulo {
+    font-size: 11px;
+    letter-spacing: 3px;
+    text-transform: uppercase;
+    color: #9f9db0;
+    margin-bottom: 6px;
+}
+
+#panelRuta .datos {
+    display: none;
+    gap: 14px;
+    margin-top: 10px;
+}
+
+#panelRuta .dato strong {
+    display: block;
+    font-family: 'Barlow Condensed', sans-serif;
+    font-size: 30px;
+    line-height: 1;
+    color: #ffffff;
+}
+
+#rutaFuente {
+    display: inline-block;
+    margin-top: 10px;
+    padding: 3px 10px;
+    border-radius: 10px;
+    font-size: 12px;
+}
+
+.boton-ruta {
+    margin-top: 8px;
+    padding: 6px 10px;
+    border: 0;
+    border-radius: 8px;
+    background: #12101c;
+    color: #3ddc84;
+    font: 600 12px Inter, Arial, sans-serif;
+    cursor: pointer;
+}
 </style>
 </head>
 
@@ -205,6 +262,16 @@ html, body {
     <div class="panel-mapa" style="position:relative;overflow:hidden;background:#e9e5de;box-shadow:0 0 60px rgba(61,220,132,0.18)">
 
         <div id="mapa"></div>
+
+        <div id="panelRuta" aria-live="polite">
+            <div class="titulo">Ruta estimada</div>
+            <div id="rutaMensaje">Hacé clic en el mapa para ubicar al pasajero.</div>
+            <div id="rutaDatos" class="datos">
+                <div class="dato"><strong id="rutaKm">-</strong>km</div>
+                <div class="dato"><strong id="rutaEta">-</strong>min</div>
+            </div>
+            <span id="rutaFuente" hidden></span>
+        </div>
 
         <div style="position:absolute;z-index:500;bottom:22px;right:22px;background:#12101c;color:#d4d3e0;font-size:13px;padding:9px 16px;border-radius:20px;display:flex;align-items:center;gap:16px">
 
@@ -338,7 +405,13 @@ function crearPopup(id, tipo) {
     const estado = document.createElement('div');
     estado.textContent = 'Estado: Disponible para recibir viajes';
 
-    contenido.append(conductor, vehiculo, estado);
+    const boton = document.createElement('button');
+    boton.type = 'button';
+    boton.className = 'boton-ruta';
+    boton.textContent = 'Ruta hasta el pasajero';
+    boton.addEventListener('click', () => calcularRuta(id));
+
+    contenido.append(conductor, vehiculo, estado, boton);
 
     return contenido;
 }
@@ -369,7 +442,7 @@ function validarConductores(datos) {
             !Number.isFinite(lon) ||
             lat < -90 || lat > 90 ||
             lon < -180 || lon > 180 ||
-            c.disponible !== true ||
+            c.disponible === false ||
             idsVistos.has(id)
         ) {
             return;
@@ -429,8 +502,6 @@ function actualizarMapa(conductores) {
         actuales.add(id);
         posiciones.push([lat, lon]);
 
-        const popup = crearPopup(id, tipo);
-
         const existente = marcadores[id];
 
         if (!existente) {
@@ -439,7 +510,7 @@ function actualizarMapa(conductores) {
                 zIndexOffset: 1000
             }).addTo(mapa);
 
-            marker.bindPopup(popup);
+            marker.bindPopup(crearPopup(id, tipo));
 
             marcadores[id] = {
                 marker,
@@ -451,10 +522,9 @@ function actualizarMapa(conductores) {
 
             if (existente.tipo !== tipo) {
                 existente.marker.setIcon(iconoVehiculo(tipo));
+                existente.marker.setPopupContent(crearPopup(id, tipo));
                 existente.tipo = tipo;
             }
-
-            existente.marker.setPopupContent(popup);
 
             if (!mapa.hasLayer(existente.marker)) {
                 existente.marker.addTo(mapa);
@@ -467,6 +537,11 @@ function actualizarMapa(conductores) {
         if (!actuales.has(id)) {
             mapa.removeLayer(marcadores[id].marker);
             delete marcadores[id];
+
+            if (id === conductorRuta) {
+                limpiarRuta();
+                mostrarMensajeRuta(`El conductor ${id} ya no está disponible.`);
+            }
         }
     });
 
@@ -500,6 +575,165 @@ function actualizarEstadoApi(mensaje, conectado) {
     }
 }
 
+// --- Pasajero y ruta (ORS) ---
+// Solo se llama a /mapa/api/ruta cuando el usuario hace clic, nunca en el ciclo de 3 s.
+let marcadorPasajero = null;
+let lineaRuta = null;
+let conductorRuta = null;
+// Cada clic numera su pedido: si llega tarde la respuesta de uno anterior, se ignora
+let pedidoRuta = 0;
+
+// Valida la geometría de la API: puntos [latitud, longitud] listos para Leaflet
+function geometriaValida(geometria) {
+    if (!Array.isArray(geometria) || geometria.length < 2) return null;
+
+    const puntos = [];
+    for (const punto of geometria) {
+        if (!Array.isArray(punto)) return null;
+        const lat = Number(punto[0]);
+        const lon = Number(punto[1]);
+        if (
+            !Number.isFinite(lat) || !Number.isFinite(lon) ||
+            lat < -90 || lat > 90 || lon < -180 || lon > 180
+        ) {
+            return null;
+        }
+        puntos.push([lat, lon]);
+    }
+    return puntos;
+}
+
+const NOMBRE_FUENTE = {
+    openrouteservice: 'OpenRouteService',
+    estimacion_local: 'Estimación local'
+};
+
+function mostrarMensajeRuta(mensaje) {
+    document.getElementById('rutaMensaje').textContent = mensaje;
+    document.getElementById('rutaDatos').style.display = 'none';
+    document.getElementById('rutaFuente').hidden = true;
+}
+
+function limpiarRuta() {
+    if (lineaRuta) {
+        mapa.removeLayer(lineaRuta);
+        lineaRuta = null;
+    }
+    conductorRuta = null;
+    // Invalida cualquier pedido de ruta que siga en curso
+    pedidoRuta++;
+}
+
+mapa.on('click', evento => {
+    const { lat, lng } = evento.latlng;
+
+    if (marcadorPasajero) {
+        marcadorPasajero.setLatLng([lat, lng]);
+    } else {
+        marcadorPasajero = L.circleMarker([lat, lng], {
+            radius: 9,
+            color: '#12101c',
+            weight: 3,
+            fillColor: '#4f8cff',
+            fillOpacity: 1
+        }).addTo(mapa).bindTooltip('Pasajero');
+    }
+
+    limpiarRuta();
+    mostrarMensajeRuta('Pasajero ubicado. Abrí un conductor y tocá "Ruta hasta el pasajero".');
+});
+
+async function calcularRuta(id) {
+    if (!marcadorPasajero) {
+        mostrarMensajeRuta('Primero hacé clic en el mapa para ubicar al pasajero.');
+        return;
+    }
+
+    const conductor = marcadores[id];
+    if (!conductor) {
+        mostrarMensajeRuta(`El conductor ${id} ya no está disponible.`);
+        return;
+    }
+
+    const origen = conductor.marker.getLatLng();
+    const destino = marcadorPasajero.getLatLng();
+
+    limpiarRuta();
+    const pedido = ++pedidoRuta;
+    mostrarMensajeRuta(`Calculando ruta del conductor ${id}...`);
+
+    const parametros = new URLSearchParams({
+        origen_latitud: origen.lat,
+        origen_longitud: origen.lng,
+        destino_latitud: destino.lat,
+        destino_longitud: destino.lng,
+        tipo_vehiculo: conductor.tipo
+    });
+
+    try {
+        const respuesta = await fetch(`/mapa/api/ruta?${parametros}`, {
+            headers: { 'Accept': 'application/json' },
+            signal: AbortSignal.timeout(8000)
+        });
+
+        if (!respuesta.ok) {
+            throw new Error('HTTP ' + respuesta.status);
+        }
+
+        const datos = await respuesta.json();
+
+        // Mientras se esperaba la respuesta se pidió otra ruta, se movió al pasajero
+        // o el conductor dejó de estar disponible: no se dibuja nada viejo
+        if (pedido !== pedidoRuta || !marcadores[id]) return;
+
+        const km = Number(datos.distancia_estimada_km);
+        const eta = Number(datos.eta_minutos);
+
+        if (!Number.isFinite(km) || !Number.isFinite(eta)) {
+            throw new Error('Formato de respuesta inválido');
+        }
+
+        const trazado = geometriaValida(datos.geometria);
+
+        if (trazado) {
+            // Ruta real por calles (OpenRouteService): línea sólida y el mapa se ajusta para verla entera
+            lineaRuta = L.polyline(trazado, {
+                color: '#1f6feb',
+                weight: 5,
+                opacity: 0.9
+            }).addTo(mapa);
+            mapa.fitBounds(lineaRuta.getBounds(), { padding: [40, 40], maxZoom: 16 });
+        } else {
+            // Sin trazado (estimación local): línea recta punteada entre conductor y pasajero
+            lineaRuta = L.polyline([origen, destino], {
+                color: '#12101c',
+                weight: 4,
+                dashArray: '6 8'
+            }).addTo(mapa);
+        }
+        conductorRuta = id;
+
+        const fuente = String(datos.fuente ?? '');
+        const etiqueta = document.getElementById('rutaFuente');
+
+        document.getElementById('rutaMensaje').textContent = `Conductor ${id} → pasajero`;
+        document.getElementById('rutaKm').textContent = km.toFixed(2);
+        document.getElementById('rutaEta').textContent = String(eta);
+        document.getElementById('rutaDatos').style.display = 'flex';
+
+        etiqueta.textContent = Object.hasOwn(NOMBRE_FUENTE, fuente) ? NOMBRE_FUENTE[fuente] : fuente;
+        const esOrs = fuente === 'openrouteservice';
+        etiqueta.style.background = esOrs ? 'rgba(61,220,132,.18)' : 'rgba(224,168,62,.18)';
+        etiqueta.style.color = esOrs ? '#3ddc84' : '#e0a83e';
+        etiqueta.hidden = false;
+
+    } catch (error) {
+        if (pedido !== pedidoRuta) return;
+        console.error('Error al consultar /mapa/api/ruta:', error);
+        mostrarMensajeRuta('No se pudo calcular la ruta.');
+    }
+}
+
 let consultaEnCurso = false;
 
 async function actualizarConductores() {
@@ -507,17 +741,20 @@ async function actualizarConductores() {
         consultaEnCurso = true;
 
     try {
-        const respuesta = await fetch('/api/v1/conductores', {
+        // Ruta interna del mapa, fuera de /api/v1: no necesita token de M1
+        const respuesta = await fetch('/mapa/api/conductores', {
             method: 'GET',
             cache: 'no-store',
             signal: AbortSignal.timeout(5000),
             headers: {
                 'Accept': 'application/json'
-
-                // Si JWT está activo, agregar:
-                // 'Authorization': `Bearer ${token}`
             }
         });
+
+        if (respuesta.status === 503) {
+            actualizarEstadoApi('M3 no disponible', false);
+            return;
+        }
 
         if (!respuesta.ok) {
             throw new Error('HTTP ' + respuesta.status);
@@ -537,7 +774,7 @@ async function actualizarConductores() {
 
     } catch (error) {
         console.error(
-            'Error al consultar /api/v1/conductores:',
+            'Error al consultar /mapa/api/conductores:',
             error
         );
         actualizarEstadoApi('Error de conexión con API', false);
