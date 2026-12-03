@@ -15,6 +15,14 @@ import { requestId, REQUEST_ID_HEADER } from './middleware/requestId.js';
 import { autenticacion, autenticacionActiva } from './middleware/autenticacion.js';
 import { sendProblem, logError, notFoundHandler, errorHandler } from './errors/problem.js';
 import { calcularRutaORS, obtenerRutaORS, geocodificarDireccionORS } from './mapas.js';
+import {
+    obtenerTokenM1,
+    renovarTokenM1,
+    TokenM1Error,
+    tokenM1Configurado,
+    configuracionTokenM1Incompleta,
+    variablesTokenM1Faltantes,
+} from './tokenM1.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -399,6 +407,17 @@ async function consultarConductoresM3(
         throw new M3UnavailableError('M3_BASE_URL no está configurado.');
     }
 
+    // Token de M4 emitido por M1 (client credentials). null si M1_* no está configurado:
+    // en ese caso se llama a M3 sin Authorization, como antes (simulador y CI).
+    let token: string | null;
+    try {
+        token = await obtenerTokenM1();
+    } catch (error) {
+        // Sin token no se puede consultar a M3: para el cliente es lo mismo que M3 caído
+        const motivo = error instanceof TokenM1Error ? error.message : 'error desconocido';
+        throw new M3UnavailableError(`No se pudo obtener el token de M1 para consultar M3: ${motivo}`);
+    }
+
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), M3_TIMEOUT_MS);
 
@@ -406,14 +425,36 @@ async function consultarConductoresM3(
         return await Promise.all(
             ids.map(async (id): Promise<ConductorM3 | null> => {
                 const url = `${baseUrl}/conductores/${encodeURIComponent(id)}`;
-                const respuesta = await fetch(url, {
+                const pedirAM3 = (tokenActual: string | null) => fetch(url, {
                     method: 'GET',
                     headers: {
                         Accept: 'application/json',
                         [REQUEST_ID_HEADER]: requestIdActual,
+                        ...(tokenActual && { Authorization: `Bearer ${tokenActual}` }),
                     },
                     signal: controller.signal,
                 });
+
+                let respuesta = await pedirAM3(token);
+
+                // M3 rechazó el token (vencido o revocado): se renueva UNA vez y se reintenta.
+                // renovarTokenM1 evita pedir varios tokens si varios conductores reciben 401 a la vez.
+                if (respuesta.status === 401 && token) {
+                    let tokenNuevo: string | null;
+                    try {
+                        tokenNuevo = await renovarTokenM1(token);
+                    } catch (error) {
+                        const motivo = error instanceof TokenM1Error ? error.message : 'error desconocido';
+                        throw new M3UnavailableError(`No se pudo renovar el token de M1 para consultar M3: ${motivo}`);
+                    }
+                    respuesta = await pedirAM3(tokenNuevo);
+                }
+
+                if (respuesta.status === 401) {
+                    throw new M3UnavailableError(
+                        `M3 rechazó la autenticación de M4 (HTTP 401) al consultar el conductor ${id}.`
+                    );
+                }
 
                 // Si el conductor ya no existe en M3, se descarta sin tirar 503
                 if (respuesta.status === 404) {
@@ -1296,6 +1337,15 @@ if (process.env.NODE_ENV !== 'test') {
         console.log(`[M4] Servidor TypeScript ejecutándose en el puerto ${PORT}`);
         if (!autenticacionActiva()) {
             console.warn('[M4] Autenticación JWT DESACTIVADA: falta configurar JWT_SECRETO o JWT_JWKS_URL');
+        }
+        // Token de M4 para llamar a M3: solo se informan los NOMBRES de las variables, nunca sus valores
+        if (configuracionTokenM1Incompleta()) {
+            console.warn(
+                `[M4] Token de M1 para M3 DESACTIVADO: configuración incompleta, falta ${variablesTokenM1Faltantes().join(', ')}. ` +
+                'M4 llama a M3 sin Authorization.'
+            );
+        } else if (!tokenM1Configurado()) {
+            console.log('[M4] M1_TOKEN_URL, M1_CLIENT_ID y M1_CLIENT_SECRET sin configurar: M4 llama a M3 sin Authorization');
         }
     });
     const detener = () => servidor.close(() => {
