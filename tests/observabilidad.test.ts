@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import request from 'supertest';
 import { readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
@@ -16,9 +16,11 @@ const { directorioLogs } = await vi.hoisted(async () => {
 });
 
 const { redisMock, pipelineMock } = vi.hoisted(() => {
+    // index.ts lee M3_BASE_URL al cargarse: la ruta del mapa valida los conductores con M3
+    process.env.M3_BASE_URL = 'http://m3.test';
     const pipelineMock = {
         exists: vi.fn(),
-        geopos: vi.fn(),
+        hgetall: vi.fn(),
         exec: vi.fn()
     };
     return {
@@ -29,7 +31,8 @@ const { redisMock, pipelineMock } = vi.hoisted(() => {
             get: vi.fn(),
             del: vi.fn(),
             srem: vi.fn(),
-            smembers: vi.fn(),
+            zrange: vi.fn(),
+            zrem: vi.fn(),
             pipeline: vi.fn(() => pipelineMock),
             ping: vi.fn()
         }
@@ -57,6 +60,11 @@ async function lineasDelLog(): Promise<Array<Record<string, any>>> {
 beforeEach(() => {
     vi.clearAllMocks();
     redisMock.pipeline.mockImplementation(() => pipelineMock);
+});
+
+afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
 });
 
 describe('POST /api/v1/conductores/:conductor_id/reserva', () => {
@@ -154,39 +162,99 @@ describe('POST /api/v1/conductores/:conductor_id/reserva', () => {
     });
 });
 
-describe('GET /api/v1/conductores', () => {
-    it('devuelve lista vacía si no hay disponibles', async () => {
-        redisMock.smembers.mockResolvedValue([]);
+// Respuesta de M3 para un conductor habilitado con su vehículo activo
+function respuestaM3(id: string, tipo = 'AUTO') {
+    return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+            id,
+            habilitacion: 'APROBADA',
+            id_vehiculo_activo: `veh-${id}`,
+            vehiculos: [{ id: `veh-${id}`, tipo, habilitacion: 'APROBADA' }]
+        })
+    };
+}
 
-        const respuesta = await request(app).get('/api/v1/conductores');
+// Entradas del pipeline por conductor: [HGETALL ubicacion, HGETALL estado, EXISTS reserva]
+const UBICACION = { latitud: '-27.45', longitud: '-58.98' };
+const DISPONIBLE = { connected: 'true', available: 'true' };
+
+describe('GET /mapa/api/conductores', () => {
+    it('devuelve lista vacía si no hay conductores en el índice geográfico', async () => {
+        redisMock.zrange.mockResolvedValue([]);
+
+        const respuesta = await request(app).get('/mapa/api/conductores');
 
         expect(respuesta.status).toBe(200);
         expect(respuesta.body.conductores).toEqual([]);
+        expect(redisMock.zrange).toHaveBeenCalledWith('conductores_geo', '0', '-1');
         expect(redisMock.pipeline).not.toHaveBeenCalled();
     });
 
-    it('devuelve solo los activos, sin reserva y con ubicación', async () => {
-        redisMock.smembers.mockImplementation(async (clave: string) => clave.endsWith('AUTO') ? ['1', '2'] : ['3']);
+    it('devuelve solo los disponibles, sin reserva, con ubicación y validados por M3', async () => {
+        const fetchM3 = vi.fn(async (url: string) => respuestaM3(url.split('/').pop()!));
+        vi.stubGlobal('fetch', fetchM3);
+        redisMock.zrange.mockResolvedValue(['1', '2', '3', '4']);
+        redisMock.zrem.mockResolvedValue(1);
         pipelineMock.exec.mockResolvedValue([
-            [null, 1], [null, 0], [null, [['-58.98', '-27.45']]], // 1: activo y libre
-            [null, 1], [null, 1], [null, [['-58.99', '-27.46']]], // 2: reservado
-            [null, 1], [null, 0], [null, [null]]                  // 3: sin ubicación
+            [null, UBICACION], [null, DISPONIBLE], [null, 0],                                      // 1: libre
+            [null, UBICACION], [null, DISPONIBLE], [null, 1],                                      // 2: reservado
+            [null, {}], [null, DISPONIBLE], [null, 0],                                             // 3: ubicación vencida
+            [null, UBICACION], [null, { connected: 'true', available: 'false' }], [null, 0]        // 4: no disponible
         ]);
 
-        const respuesta = await request(app).get('/api/v1/conductores');
+        const respuesta = await request(app).get('/mapa/api/conductores');
 
         expect(respuesta.status).toBe(200);
+        expect(respuesta.headers['cache-control']).toBe('no-store');
         expect(respuesta.body.conductores).toEqual([
-            { conductor_id: '1', tipo_vehiculo: 'AUTO', longitud: -58.98, latitud: -27.45 }
+            { conductor_id: '1', tipo_vehiculo: 'AUTO', latitud: -27.45, longitud: -58.98, disponible: true }
         ]);
+        expect(redisMock.zrem).toHaveBeenCalledWith('conductores_geo', '3');
+        // Solo se consulta a M3 por los candidatos que pasaron el filtro de Redis
+        expect(fetchM3).toHaveBeenCalledTimes(1);
+        expect(fetchM3.mock.calls[0][0]).toBe('http://m3.test/conductores/1');
+    });
+
+    it('responde 503 M3_UNAVAILABLE si M3 no contesta', async () => {
+        vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('ECONNREFUSED')));
+        redisMock.zrange.mockResolvedValue(['1']);
+        pipelineMock.exec.mockResolvedValue([[null, UBICACION], [null, DISPONIBLE], [null, 0]]);
+
+        const respuesta = await request(app).get('/mapa/api/conductores');
+
+        expect(respuesta.status).toBe(503);
+        expect(respuesta.body.code).toBe('M3_UNAVAILABLE');
     });
 
     it('devuelve 500 si falla Redis', async () => {
-        redisMock.smembers.mockRejectedValue(new Error('redis caído'));
+        redisMock.zrange.mockRejectedValue(new Error('redis caído'));
 
-        const respuesta = await request(app).get('/api/v1/conductores');
+        const respuesta = await request(app).get('/mapa/api/conductores');
 
         expect(respuesta.status).toBe(500);
+    });
+});
+
+describe('GET /mapa/api/ruta', () => {
+    it('devuelve distancia, ETA y fuente con la misma estimación que /api/v1/rutas/estimacion', async () => {
+        // Sin clave de ORS se usa la estimación local: no sale a internet
+        vi.stubEnv('ORS_API_KEY', '');
+        const consulta = '?origen_latitud=-27.4511&origen_longitud=-58.9867&destino_latitud=-27.4514&destino_longitud=-58.9790';
+
+        const respuesta = await request(app).get('/mapa/api/ruta' + consulta);
+
+        expect(respuesta.status).toBe(200);
+        expect(respuesta.body).toMatchObject({ fuente: 'estimacion_local' });
+        expect(respuesta.body.distancia_estimada_km).toBeGreaterThan(0);
+        expect(respuesta.body.eta_minutos).toBeGreaterThanOrEqual(1);
+    });
+
+    it('responde 400 si faltan coordenadas', async () => {
+        const respuesta = await request(app).get('/mapa/api/ruta?origen_latitud=-27.45');
+
+        expect(respuesta.status).toBe(400);
     });
 });
 
@@ -233,9 +301,9 @@ describe('Observabilidad', () => {
     });
 
     it('escribe en el archivo el pedido y los logs de la app con el mismo ID de solicitud', async () => {
-        redisMock.smembers.mockRejectedValue(new Error('redis caído'));
+        redisMock.zrange.mockRejectedValue(new Error('redis caído'));
 
-        await request(app).get('/api/v1/conductores').set('X-Request-ID', 'pedido-con-error');
+        await request(app).get('/mapa/api/conductores').set('X-Request-ID', 'pedido-con-error');
 
         const delPedido = (await lineasDelLog()).filter(linea => linea.request_id === 'pedido-con-error');
         // El middleware de errores (logError) registra el mensaje del error original
@@ -244,7 +312,7 @@ describe('Observabilidad', () => {
 
         expect(error).toMatchObject({ level: 'ERROR', service: 'm4-g14', trace_id: 'pedido-con-error' });
         expect(error?.message).toContain('redis caído');
-        expect(final).toMatchObject({ level: 'ERROR', http_route: '/api/v1/conductores', http_status_code: 500 });
+        expect(final).toMatchObject({ level: 'ERROR', http_route: '/mapa/api/conductores', http_status_code: 500 });
     });
 
     it('el envoltorio de Redis devuelve el resultado sin el SDK activo', async () => {

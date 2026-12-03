@@ -72,7 +72,7 @@ const { redisMock } = vi.hoisted(() => {
         redisMock: {
             hset: vi.fn(), hgetall: vi.fn(), geoadd: vi.fn(), set: vi.fn(), get: vi.fn(), del: vi.fn(),
             sadd: vi.fn(), srem: vi.fn(), geosearch: vi.fn(), exists: vi.fn(), sismember: vi.fn(),
-            smembers: vi.fn(), ping: vi.fn(),
+            zrange: vi.fn(), ping: vi.fn(),
             eval: vi.fn(),
             multi: vi.fn(() => transaccion)
         }
@@ -176,14 +176,14 @@ describe('Trazas', () => {
     });
 
     it('marca con error el span de Redis que falla y el span HTTP con 500', async () => {
-        redisMock.smembers.mockRejectedValue(new Error('redis caído'));
+        redisMock.zrange.mockRejectedValue(new Error('redis caído'));
 
-        await request(app).get('/api/v1/conductores').set('X-Request-ID', 'traza-error');
+        await request(app).get('/mapa/api/conductores').set('X-Request-ID', 'traza-error');
         await exportarTrazas();
 
         const spans = spansDelPedido('traza-error');
         const servidor = spans.find(s => s.kind === SERVER);
-        const redis = spans.filter(s => s.name === 'SMEMBERS');
+        const redis = spans.filter(s => s.name === 'ZRANGE');
 
         expect(servidor.status.code).toBe(ERROR);
         expect(servidor.attributes['http.status_code']).toBe(500);
@@ -227,10 +227,10 @@ describe('Trazas', () => {
 
     it('cierra con error el span si el cliente corta antes de la respuesta', async () => {
         let responder: (valor: string[]) => void = () => {};
-        redisMock.smembers.mockReturnValue(new Promise(resolve => { responder = resolve; }));
+        redisMock.zrange.mockReturnValue(new Promise(resolve => { responder = resolve; }));
 
         await expect(
-            request(app).get('/api/v1/conductores').set('X-Request-ID', 'traza-cortada').timeout(100)
+            request(app).get('/mapa/api/conductores').set('X-Request-ID', 'traza-cortada').timeout(100)
         ).rejects.toThrow();
         await new Promise(resolve => setTimeout(resolve, 50));
         // Deja terminar el handler, que sigue corriendo después del corte, antes de exportar
@@ -250,9 +250,9 @@ describe('Trazas', () => {
     });
 
     it('los logs del pedido llevan el ID de traza de OpenTelemetry', async () => {
-        redisMock.smembers.mockRejectedValue(new Error('redis caído'));
+        redisMock.zrange.mockRejectedValue(new Error('redis caído'));
 
-        await request(app).get('/api/v1/conductores').set('X-Request-ID', 'log-con-traza');
+        await request(app).get('/mapa/api/conductores').set('X-Request-ID', 'log-con-traza');
         await exportarTrazas();
         const lineas = (await lineasDelLog()).filter(linea => linea.request_id === 'log-con-traza');
         const traceId = spansDelPedido('log-con-traza').find(s => s.kind === SERVER).spanContext().traceId;
