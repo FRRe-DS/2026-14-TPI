@@ -580,6 +580,28 @@ function actualizarEstadoApi(mensaje, conectado) {
 let marcadorPasajero = null;
 let lineaRuta = null;
 let conductorRuta = null;
+// Cada clic numera su pedido: si llega tarde la respuesta de uno anterior, se ignora
+let pedidoRuta = 0;
+
+// Valida la geometría de la API: puntos [latitud, longitud] listos para Leaflet
+function geometriaValida(geometria) {
+    if (!Array.isArray(geometria) || geometria.length < 2) return null;
+
+    const puntos = [];
+    for (const punto of geometria) {
+        if (!Array.isArray(punto)) return null;
+        const lat = Number(punto[0]);
+        const lon = Number(punto[1]);
+        if (
+            !Number.isFinite(lat) || !Number.isFinite(lon) ||
+            lat < -90 || lat > 90 || lon < -180 || lon > 180
+        ) {
+            return null;
+        }
+        puntos.push([lat, lon]);
+    }
+    return puntos;
+}
 
 const NOMBRE_FUENTE = {
     openrouteservice: 'OpenRouteService',
@@ -598,6 +620,8 @@ function limpiarRuta() {
         lineaRuta = null;
     }
     conductorRuta = null;
+    // Invalida cualquier pedido de ruta que siga en curso
+    pedidoRuta++;
 }
 
 mapa.on('click', evento => {
@@ -635,6 +659,7 @@ async function calcularRuta(id) {
     const destino = marcadorPasajero.getLatLng();
 
     limpiarRuta();
+    const pedido = ++pedidoRuta;
     mostrarMensajeRuta(`Calculando ruta del conductor ${id}...`);
 
     const parametros = new URLSearchParams({
@@ -656,6 +681,11 @@ async function calcularRuta(id) {
         }
 
         const datos = await respuesta.json();
+
+        // Mientras se esperaba la respuesta se pidió otra ruta, se movió al pasajero
+        // o el conductor dejó de estar disponible: no se dibuja nada viejo
+        if (pedido !== pedidoRuta || !marcadores[id]) return;
+
         const km = Number(datos.distancia_estimada_km);
         const eta = Number(datos.eta_minutos);
 
@@ -663,12 +693,24 @@ async function calcularRuta(id) {
             throw new Error('Formato de respuesta inválido');
         }
 
-        // Línea recta punteada: la API devuelve distancia y ETA, no el trazado por calles
-        lineaRuta = L.polyline([origen, destino], {
-            color: '#12101c',
-            weight: 4,
-            dashArray: '6 8'
-        }).addTo(mapa);
+        const trazado = geometriaValida(datos.geometria);
+
+        if (trazado) {
+            // Ruta real por calles (OpenRouteService): línea sólida y el mapa se ajusta para verla entera
+            lineaRuta = L.polyline(trazado, {
+                color: '#1f6feb',
+                weight: 5,
+                opacity: 0.9
+            }).addTo(mapa);
+            mapa.fitBounds(lineaRuta.getBounds(), { padding: [40, 40], maxZoom: 16 });
+        } else {
+            // Sin trazado (estimación local): línea recta punteada entre conductor y pasajero
+            lineaRuta = L.polyline([origen, destino], {
+                color: '#12101c',
+                weight: 4,
+                dashArray: '6 8'
+            }).addTo(mapa);
+        }
         conductorRuta = id;
 
         const fuente = String(datos.fuente ?? '');
@@ -686,6 +728,7 @@ async function calcularRuta(id) {
         etiqueta.hidden = false;
 
     } catch (error) {
+        if (pedido !== pedidoRuta) return;
         console.error('Error al consultar /mapa/api/ruta:', error);
         mostrarMensajeRuta('No se pudo calcular la ruta.');
     }

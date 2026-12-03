@@ -44,22 +44,50 @@ function calcularRutaFallback(
     };
 }
 
-// 1. Calcular distancia y ETA real por calles usando OpenRouteService (HeiGIT)
-export async function calcularRutaORS(
+// Ruta con el trazado por calles, para dibujarla en el mapa (front/mapa.html).
+// geometria viene en orden [latitud, longitud], como la usa Leaflet; null si se usó el fallback local.
+export interface ResultadoRutaConGeometria extends ResultadoRuta {
+    geometria: Array<[number, number]> | null;
+}
+
+// ORS devuelve la línea en GeoJSON, con cada punto en orden [longitud, latitud]
+function convertirGeometriaORS(coordenadas: unknown): Array<[number, number]> | null {
+    if (!Array.isArray(coordenadas)) return null;
+
+    const puntos: Array<[number, number]> = [];
+    for (const punto of coordenadas) {
+        if (!Array.isArray(punto) || punto.length < 2) return null;
+        const [lon, lat] = punto;
+        if (
+            typeof lat !== 'number' || typeof lon !== 'number' ||
+            !Number.isFinite(lat) || !Number.isFinite(lon) ||
+            lat < -90 || lat > 90 || lon < -180 || lon > 180
+        ) {
+            return null;
+        }
+        puntos.push([lat, lon]);
+    }
+
+    return puntos.length >= 2 ? puntos : null;
+}
+
+// 1. Distancia, ETA y trazado real por calles usando OpenRouteService (HeiGIT)
+export async function obtenerRutaORS(
     origenLat: number,
     origenLon: number,
     destinoLat: number,
     destinoLon: number,
     tipoVehiculo = 'AUTO'
-): Promise<ResultadoRuta> {
+): Promise<ResultadoRutaConGeometria> {
     const apiKey = process.env.ORS_API_KEY?.trim();
 
     if (!apiKey) {
-        return calcularRutaFallback(origenLat, origenLon, destinoLat, destinoLon, tipoVehiculo);
+        return { ...calcularRutaFallback(origenLat, origenLon, destinoLat, destinoLon, tipoVehiculo), geometria: null };
     }
 
     try {
-        // IMPORTANTE: OpenRouteService exige las coordenadas en orden longitud,latitud
+        // IMPORTANTE: OpenRouteService exige las coordenadas en orden longitud,latitud.
+        // El GET de directions responde en GeoJSON: summary en properties y la línea en geometry.
         const url =
             `${ORS_BASE_URL}/openrouteservice/v2/directions/driving-car` +
             `?start=${origenLon},${origenLat}&end=${destinoLon},${destinoLat}`;
@@ -82,10 +110,12 @@ export async function calcularRutaORS(
                 properties?: {
                     summary?: { distance?: number; duration?: number };
                 };
+                geometry?: { type?: string; coordinates?: unknown };
             }>;
         };
 
-        const summary = data.features?.[0]?.properties?.summary;
+        const ruta = data.features?.[0];
+        const summary = ruta?.properties?.summary;
         if (!summary || typeof summary.distance !== 'number' || typeof summary.duration !== 'number') {
             throw new Error('Respuesta de ORS sin summary válido');
         }
@@ -95,16 +125,41 @@ export async function calcularRutaORS(
         const factorVehiculo = tipoVehiculo.toUpperCase() === 'MOTO' ? 0.85 : 1;
         const etaMinutos = Math.max(1, Math.round((summary.duration / 60) * factorVehiculo));
 
+        // Si el trazado viene mal formado se conservan km y ETA de ORS; el mapa dibuja la línea recta
+        const geometria = ruta?.geometry?.type === 'LineString'
+            ? convertirGeometriaORS(ruta.geometry.coordinates)
+            : null;
+
         return {
             distancia_estimada_km: distanciaKm,
             eta_minutos: etaMinutos,
             calculado_en: new Date().toISOString(),
-            fuente: 'openrouteservice'
+            fuente: 'openrouteservice',
+            geometria
         };
     } catch {
         // Si HeiGIT tarda más de ORS_TIMEOUT_MS o devuelve error, responde el fallback sin romper la API
-        return calcularRutaFallback(origenLat, origenLon, destinoLat, destinoLon, tipoVehiculo);
+        return { ...calcularRutaFallback(origenLat, origenLon, destinoLat, destinoLon, tipoVehiculo), geometria: null };
     }
+}
+
+// Lo que usa GET /api/v1/rutas/estimacion: los mismos campos de siempre, SIN geometria,
+// porque EstimacionRuta en el contrato tiene additionalProperties: false.
+export async function calcularRutaORS(
+    origenLat: number,
+    origenLon: number,
+    destinoLat: number,
+    destinoLon: number,
+    tipoVehiculo = 'AUTO'
+): Promise<ResultadoRuta> {
+    const ruta = await obtenerRutaORS(origenLat, origenLon, destinoLat, destinoLon, tipoVehiculo);
+
+    return {
+        distancia_estimada_km: ruta.distancia_estimada_km,
+        eta_minutos: ruta.eta_minutos,
+        calculado_en: ruta.calculado_en,
+        fuente: ruta.fuente
+    };
 }
 
 // Catálogo local de Resistencia como respaldo para geocodificación

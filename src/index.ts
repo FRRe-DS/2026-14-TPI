@@ -14,7 +14,7 @@ import {
 import { requestId, REQUEST_ID_HEADER } from './middleware/requestId.js';
 import { autenticacion, autenticacionActiva } from './middleware/autenticacion.js';
 import { sendProblem, logError, notFoundHandler, errorHandler } from './errors/problem.js';
-import { calcularRutaORS, geocodificarDireccionORS } from './mapas.js';
+import { calcularRutaORS, obtenerRutaORS, geocodificarDireccionORS } from './mapas.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -987,8 +987,10 @@ app.post('/api/v1/conductores/:conductor_id/reserva', async (req: Request, res: 
 // ============================================================================
 // 5. ESTIMACIÓN DE RUTAS, GEOCODIFICACIÓN Y HEALTHCHECKS
 // ============================================================================
-// La comparten /api/v1/rutas/estimacion (con JWT) y /mapa/api/ruta (para el mapa)
-async function responderEstimacionRuta(req: Request, res: Response): Promise<any> {
+// La comparten /api/v1/rutas/estimacion (con JWT) y /mapa/api/ruta (para el mapa): misma validación,
+// cambia solo la función de cálculo (la del mapa agrega la geometría, que no está en el contrato).
+const responderEstimacionRuta = (calcular: typeof calcularRutaORS) =>
+    async (req: Request, res: Response): Promise<any> => {
     const origenLat = parseFloat(String(req.query.origen_latitud ?? 'NaN'));
     const origenLon = parseFloat(String(req.query.origen_longitud ?? 'NaN'));
     const destinoLat = parseFloat(String(req.query.destino_latitud ?? 'NaN'));
@@ -1012,7 +1014,7 @@ async function responderEstimacionRuta(req: Request, res: Response): Promise<any
         );
     }
 
-    const resultado = await calcularRutaORS(
+    const resultado = await calcular(
         origenLat,
         origenLon,
         destinoLat,
@@ -1021,9 +1023,9 @@ async function responderEstimacionRuta(req: Request, res: Response): Promise<any
     );
 
     return res.status(200).json(resultado);
-}
+};
 
-app.get('/api/v1/rutas/estimacion', responderEstimacionRuta);
+app.get('/api/v1/rutas/estimacion', responderEstimacionRuta(calcularRutaORS));
 
 app.post('/api/v1/geocodificaciones', async (req: Request, res: Response): Promise<any> => {
     const body = req.body || {};
@@ -1279,8 +1281,9 @@ app.get('/mapa/api/conductores', async (req: Request, res: Response): Promise<an
 });
 
 // Estimación de ruta para el mapa: misma validación y mismo cálculo (ORS o fallback local)
-// que GET /api/v1/rutas/estimacion, pero sin JWT. Solo se llama cuando el usuario hace clic.
-app.get('/mapa/api/ruta', responderEstimacionRuta);
+// que GET /api/v1/rutas/estimacion, más el trazado por calles (geometria), y sin JWT.
+// Solo se llama cuando el usuario hace clic.
+app.get('/mapa/api/ruta', responderEstimacionRuta(obtenerRutaORS));
 
 // Montar la interfaz de Swagger
 app.use('/docs', swaggerUi.serve, swaggerUi.setup(swaggerDocument));

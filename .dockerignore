@@ -1,0 +1,18 @@
+# Lo que NO entra en la imagen (el Dockerfile hace COPY . .).
+# Secretos: el .env tiene ORS_API_KEY y la config de JWT; nunca debe quedar dentro de la imagen.
+.env
+.env.*
+!.env.example
+deploy/.env
+
+# Se generan dentro de la imagen (npm install y npm run build)
+node_modules
+dist
+
+# No hacen falta para correr la API
+.git
+.github
+venv
+.venv
+env
+coverage
